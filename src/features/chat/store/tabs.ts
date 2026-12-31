@@ -22,6 +22,7 @@ import { getSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { isEmptyAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
+import { hasUnsentInput } from "./session-utils";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
@@ -240,14 +241,14 @@ function createCacheTrimmer({ get, set }: TabDeps, closedTabCache: string[]) {
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
         );
-        const closedDraft = current.queue.length || current.failedQueue?.length ||
-          s.drafts[cached] || !isEmptyAttachments(s.composerAttachments[cached])
-          ? current.closedDraft : undefined;
-        if (cards.length || current.queue.length || current.failedQueue?.length || closedDraft) {
+        const closedDraft = hasUnsentInput(s, cached) ? current.closedDraft : undefined;
+        if (cards.length || hasUnsentInput(s, cached)) {
           bySession[cached] = {
-            ...EMPTY_SESSION, messages: cards, historyEvicted: true, closedDraft,
+            ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            historySource: current.historySource, closedDraft,
             settledRunIds: current.settledRunIds,
             queue: current.queue, failedQueue: current.failedQueue, interrupted: current.interrupted,
+            recoveredInput: current.recoveredInput, retryComposer: current.retryComposer,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
             activeProvider: current.activeProvider, providerChoice: current.providerChoice,
@@ -672,6 +673,13 @@ export function createTabActions(
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
       activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
+      // A source conflict can refuse synchronous activation of the neighbor.
+      // The closed tab has already emitted sessionEnded and must not stay active.
+      if (get().active === s.active) {
+        set({ active: null });
+        persistTabs(get().openTabs, null);
+        emitSessionActivated(null, null);
+      }
     } else {
       if (sessionId) deps.sessionEnded?.(engine, sessionId, workspacePath);
       persistTabs(openTabs, s.active);

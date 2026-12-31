@@ -692,3 +692,260 @@ async fn stopping_bridge_cancels_pending_http_handlers() {
         .await
         .expect("a pending handler still owns the sender after stop");
 }
+
+#[test]
+fn export_chunks_preserve_unicode_and_bound_large_frames() {
+    let snapshot = format!("{}{}", "x".repeat(262143), "中文🙂\"".repeat(1_800_000));
+    let parts: Vec<_> = export_chunks(&snapshot).collect();
+    assert!(snapshot.len() > 16 << 20);
+    assert!(parts
+        .iter()
+        .all(|part| json!({"payload":part}).to_string().len() < 16 << 20));
+    assert_eq!(parts.concat(), snapshot);
+}
+
+#[test]
+fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
+    let messages = vec![
+        crate::history::Message {
+            seq: 1,
+            compact_command_seq: None,
+            role: "user".into(),
+            text: "请分析以下日志 中文🙂".into(),
+            ts: Some("1700000000000".into()),
+            path: None,
+            tool_call_id: None,
+            args: None,
+            result: None,
+            todos: None,
+            usage: None,
+            model: None,
+            effort: None,
+            duration_ms: None,
+            images: vec!["ccgui-image:abc.png".into(), "ccgui-image:def.png".into()],
+        },
+        crate::history::Message {
+            seq: 2,
+            compact_command_seq: None,
+            role: "thinking".into(),
+            text: "secret reasoning".into(),
+            ts: None,
+            path: None,
+            tool_call_id: None,
+            args: None,
+            result: None,
+            todos: None,
+            usage: None,
+            model: None,
+            effort: None,
+            duration_ms: None,
+            images: vec![],
+        },
+        crate::history::Message {
+            seq: 3,
+            compact_command_seq: None,
+            role: "tool".into(),
+            text: "read".into(),
+            ts: None,
+            path: Some("src/main.rs".into()),
+            tool_call_id: Some("call-1".into()),
+            args: Some(json!({"path": "src/main.rs"})),
+            result: Some(Value::String("测".repeat(10_010))),
+            todos: None,
+            usage: Some(json!({"input_tokens": 100})),
+            model: None,
+            effort: None,
+            duration_ms: None,
+            images: vec![],
+        },
+        crate::history::Message {
+            seq: 4,
+            compact_command_seq: None,
+            role: "assistant".into(),
+            text: "最终结论：".to_string() + &"数据块".repeat(95_000),
+            ts: None,
+            path: None,
+            tool_call_id: None,
+            args: None,
+            result: None,
+            todos: None,
+            usage: None,
+            model: Some("gpt-5".into()),
+            effort: None,
+            duration_ms: None,
+            images: vec![],
+        },
+    ];
+    let args = json!({"includeTools": true, "includeThinking": false, "chunked": true});
+    let snapshot = dispatch::export_payload_json(messages, &args).unwrap();
+    let req_id = json!(42);
+    let mut wire_frames = Vec::new();
+    let mut count = 0usize;
+    for (index, part) in export_chunks(&snapshot).enumerate() {
+        wire_frames.push(
+            json!({"type":"exportChunk","id":req_id,"index":index,"payload":part}).to_string(),
+        );
+        count += 1;
+    }
+    assert!(count > 1, "snapshot should span multiple chunks");
+    wire_frames.push(
+        json!({"type":"response","id":req_id,"ok":true,"chunked":true,"chunks":count}).to_string(),
+    );
+
+    // Reassemble using the exact transport protocol expectations.
+    let mut chunks = Vec::new();
+    let mut completed: Option<usize> = None;
+    for raw in &wire_frames {
+        assert!(raw.len() < 16 << 20);
+        let frame: Value = serde_json::from_str(raw).unwrap();
+        match frame["type"].as_str() {
+            Some("exportChunk") => {
+                assert_eq!(frame["id"], req_id);
+                assert_eq!(frame["index"].as_u64().unwrap() as usize, chunks.len());
+                chunks.push(frame["payload"].as_str().unwrap().to_owned());
+            }
+            Some("response") => {
+                assert_eq!(frame["ok"], true);
+                assert_eq!(frame["chunked"], true);
+                completed = Some(frame["chunks"].as_u64().unwrap() as usize);
+            }
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+    assert_eq!(completed, Some(chunks.len()));
+    let reassembled: Vec<Value> = serde_json::from_str(&chunks.concat()).unwrap();
+    assert_eq!(
+        reassembled.len(),
+        3,
+        "thinking row must be filtered before transport"
+    );
+    assert_eq!(reassembled[0]["images"], json!(["", ""]));
+    assert_eq!(
+        reassembled[1]["result"].as_str().unwrap().chars().count(),
+        10_000
+    );
+    assert_eq!(reassembled[1]["resultOmitted"], 10);
+    assert!(reassembled[1].get("usage").is_none());
+    assert!(reassembled[2]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("最终结论："));
+}
+
+#[tokio::test]
+async fn send_export_chunks_uses_single_gzip_frame_or_relay_safe_text_chunks() {
+    use std::io::Read;
+
+    // 1. Compressible snapshot under 7 MiB sends a single gzip binary frame <= 512 KiB.
+    let compressible =
+        json!([{"seq": 1, "role": "assistant", "text": "hello world ".repeat(40_000)}]).to_string();
+    let (tx, mut rx) = mpsc::channel(16);
+    let count = send_export_chunks(
+        &tx,
+        wire::Encoding::Gzip,
+        &json!(7),
+        "load_all_session_messages",
+        &compressible,
+        export_flow::Window::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    let Message::Binary(bytes) = rx.recv().await.unwrap() else {
+        panic!("expected single compressed binary exportChunk");
+    };
+    assert!(bytes.len() <= MAX_RELAY_BINARY_EXPORT_BYTES);
+    let mut decoded = String::new();
+    flate2::read::GzDecoder::new(bytes.as_ref())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    let frame: Value = serde_json::from_str(&decoded).unwrap();
+    assert_eq!(frame["type"], "exportChunk");
+    assert_eq!(frame["id"], 7);
+    assert_eq!(frame["index"], 0);
+    assert_eq!(frame["payload"].as_str().unwrap(), compressible);
+
+    // 2. Oversized snapshot (>7 MiB) uses pure text 256 KiB chunks (no binary frames)
+    // so clients stay on the synchronous text fast-path and every chunk stays under 1 MiB
+    // even after relay base64 expansion.
+    let quote_heavy = format!("[{}]", "\"\\\"x\\\"\"".repeat(1_200_000));
+    assert!(quote_heavy.len() > SINGLE_GZIP_EXPORT_MAX_BYTES);
+    let (tx2, mut rx2) = mpsc::channel(128);
+    let count2 = send_export_chunks(
+        &tx2,
+        wire::Encoding::Gzip,
+        &json!(8),
+        "load_all_session_messages",
+        &quote_heavy,
+        export_flow::Window::default(),
+    )
+    .await
+    .unwrap();
+    assert!(count2 > 20);
+    let mut rebuilt = String::with_capacity(quote_heavy.len());
+    for expected_index in 0..count2 {
+        let Message::Text(raw) = rx2.recv().await.unwrap() else {
+            panic!("large snapshot must fall back to pure text chunks");
+        };
+        // Base64 expands by 4/3; keep every relayed frame safely below Cloudflare Worker's 1 MiB cap.
+        let relayed_estimate = raw.len().div_ceil(3) * 4 + 64;
+        assert!(
+            relayed_estimate < 1024 * 1024,
+            "relayed chunk {} bytes reached 1 MiB limit",
+            relayed_estimate
+        );
+        let parsed: Value = serde_json::from_str(raw.as_str()).unwrap();
+        assert_eq!(parsed["index"].as_u64().unwrap() as usize, expected_index);
+        rebuilt.push_str(parsed["payload"].as_str().unwrap());
+    }
+    assert_eq!(rebuilt, quote_heavy);
+}
+
+#[tokio::test]
+async fn slow_export_leaves_room_for_page_reads_and_stops_on_cancel() {
+    let request = |kind: &str, id: u64, args: Value| InvokeReq {
+        kind: kind.into(),
+        cmd: "load_all_session_messages".into(),
+        id: json!(id),
+        args,
+    };
+    let mut transfers = export_flow::Transfers::default();
+    let window = transfers.begin(&request("invoke", 7, json!({"windowed":true})));
+    let other = transfers.begin(&request("invoke", 8, json!({"windowed":true})));
+    let (out, mut rx) = mpsc::channel(256);
+    let snapshot = "x".repeat(EXPORT_CHUNK_BYTES * 108);
+    let id = json!(7);
+    let send = send_export_chunks(
+        &out,
+        wire::Encoding::Legacy,
+        &id,
+        "load_all_session_messages",
+        &snapshot,
+        window.clone(),
+    );
+    tokio::pin!(send);
+    // Even with space for the full export, only four chunks may get ahead
+    // of the receiver. No timer or simulated network speed is needed here.
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert_eq!(rx.len(), 4);
+    out.send(Message::Text("page".into())).await.unwrap();
+    transfers.control(&request("exportAck", 8, json!({"received":1})));
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert_eq!(rx.len(), 5);
+    transfers.control(&request("exportAck", 7, json!({"received":2})));
+    transfers.control(&request("exportAck", 7, json!({"received":1})));
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert_eq!(rx.len(), 7);
+    for _ in 0..4 {
+        rx.try_recv().unwrap();
+    }
+    assert_eq!(rx.try_recv().unwrap(), Message::Text("page".into()));
+    transfers.control(&request("exportCancel", 7, Value::Null));
+    assert!(send.await.is_none());
+    window.cancelled().await;
+    let cancelled = other.cancelled();
+    tokio::pin!(cancelled);
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(transfers);
+    cancelled.await;
+}

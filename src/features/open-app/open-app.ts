@@ -117,19 +117,24 @@ export async function extractCustomAppIcon(app: CustomApp): Promise<string | nul
 const PINNED_IDS_KEY = "ccgui-next.headerPinnedActions";
 const SELECTED_APP_KEY = "ccgui-next.openWorkspaceApp";
 
-/** One-time migration marker: pin lists stored before the launch script became pinnable. */
-export const LAUNCH_SCRIPT_PIN_MIGRATION_KEY =
-  "ccgui-next.headerPinnedActions.launchScriptPin";
-
-/** "terminal" is a pinnable extra action, not an open target. */
+/** Header actions that aren't open targets. */
 export const TERMINAL_ACTION_ID = "terminal";
-/** The launch-script cluster is a pinnable extra action, not an open target. */
 export const LAUNCH_SCRIPT_ACTION_ID = "launchScript";
+export const EXPORT_MARKDOWN_ACTION_ID = "exportMarkdown";
+
+// Each formerly always-visible action joins existing pin lists once. Separate
+// markers keep earlier unpins intact when another action becomes configurable.
+export const LAUNCH_SCRIPT_PIN_MIGRATION_KEY = `${PINNED_IDS_KEY}.launchScriptPin`;
+const PIN_MIGRATIONS = [
+  [LAUNCH_SCRIPT_ACTION_ID, LAUNCH_SCRIPT_PIN_MIGRATION_KEY],
+  [EXPORT_MARKDOWN_ACTION_ID, `${PINNED_IDS_KEY}.exportMarkdownPin`],
+] as const;
 
 export const DEFAULT_PINNED_IDS: readonly string[] = [
   DEFAULT_OPEN_APP_ID,
   TERMINAL_ACTION_ID,
   LAUNCH_SCRIPT_ACTION_ID,
+  EXPORT_MARKDOWN_ACTION_ID,
 ];
 
 // useSyncExternalStore snapshot: cache by raw value so repeated reads return
@@ -145,39 +150,26 @@ export function readPinnedIds(): string[] {
     raw = null;
   }
   if (pinnedSnapshot && pinnedSnapshot.raw === raw) return pinnedSnapshot.ids;
-  let ids: string[];
-  if (raw === null) {
-    // First ever read: persist the defaults and mark the migration done, so a
-    // later unpin of the launch script is not mistaken for a legacy list.
-    ids = [...DEFAULT_PINNED_IDS];
-    writeStored(PINNED_IDS_KEY, JSON.stringify(ids));
-    writeStored(LAUNCH_SCRIPT_PIN_MIGRATION_KEY, 1);
-    raw = JSON.stringify(ids);
-  } else {
-    ids =
-      readStoredJson<string[]>(PINNED_IDS_KEY, (stored) =>
-        Array.isArray(stored)
-          ? stored.filter((id): id is string => typeof id === "string")
-          : null,
-      ) ?? [...DEFAULT_PINNED_IDS];
-    // Lists stored before the launch script became pinnable predate its id;
-    // keep the previously always-visible button pinned for them exactly once,
-    // so an explicit unpin afterwards sticks.
-    if (
-      !ids.includes(LAUNCH_SCRIPT_ACTION_ID) &&
-      !readStoredBool(LAUNCH_SCRIPT_PIN_MIGRATION_KEY, false)
-    ) {
-      ids = [...ids, LAUNCH_SCRIPT_ACTION_ID];
-      writeStored(PINNED_IDS_KEY, JSON.stringify(ids));
-      writeStored(LAUNCH_SCRIPT_PIN_MIGRATION_KEY, 1);
-      raw = JSON.stringify(ids);
+  const ids =
+    readStoredJson<string[]>(PINNED_IDS_KEY, (stored) =>
+      Array.isArray(stored)
+        ? stored.filter((id): id is string => typeof id === "string")
+        : null,
+    ) ?? [...DEFAULT_PINNED_IDS];
+  const pending = PIN_MIGRATIONS.filter(([, key]) => raw === null || !readStoredBool(key, false));
+  if (pending.length > 0) {
+    for (const [id] of pending) {
+      if (!ids.includes(id)) ids.push(id);
     }
+    raw = JSON.stringify(ids);
+    writeStored(PINNED_IDS_KEY, raw);
+    for (const [, key] of pending) writeStored(key, 1);
   }
   pinnedSnapshot = { raw, ids };
   return ids;
 }
 
-/** Notifies subscribers (the launch-script cluster) after a pin change. */
+/** Notifies the menu and the header buttons after a pin change. */
 export function subscribePinnedIds(listener: () => void): () => void {
   pinnedListeners.add(listener);
   return () => {

@@ -10,11 +10,12 @@ import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import Globe from "lucide-react/dist/esm/icons/globe";
 import Search from "lucide-react/dist/esm/icons/search";
+import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { isWeb } from "@/lib/platform";
 import { canOpenInBrowser } from "./editor-view-mode";
-import { parentPath } from "./store";
+import { parentPath, useFilesStore } from "./store";
 
 export interface FileTreeMenuState {
   x: number;
@@ -78,6 +79,10 @@ export function FileTreeContextMenu({
   const targetDir = menu.isDir ? menu.path : parentPath(menu.path);
 
   const entries: (ContextMenuEntry | "separator")[] = [
+    ...(!menu.isDir ? [{
+      id: "split-right", label: t("files.openSplitRight"), icon: <Columns2 className="size-4" aria-hidden />,
+      onSelect: () => void useFilesStore.getState().openFile(menu.path, undefined, "right"),
+    }] : []),
     { id: "new-file", label: t("files.newFile"), icon: <FilePlus className="size-4" aria-hidden />, onSelect: () => onNewFile(targetDir) },
     { id: "new-folder", label: t("files.newFolder"), icon: <FolderPlus className="size-4" aria-hidden />, onSelect: () => onNewFolder(targetDir) },
     // Offered for file rows too: `targetDir` is then the containing folder,

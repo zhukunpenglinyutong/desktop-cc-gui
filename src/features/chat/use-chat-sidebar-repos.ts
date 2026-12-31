@@ -1,3 +1,4 @@
+import { catalogCollisionKeys, catalogThreadId, matchesHistorySource, sessionsByKey } from "./store/session-utils";
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { AiChatRepo, AiChatRepoSection } from "@/components/application/ai-chat/ai-chat-sidebar";
@@ -43,18 +44,21 @@ function indexThreads(
       id: sessionKey(engine, null, workspacePath), label: t("chat.newChat"), engine, time: "", isDraft: true,
     });
   }
+  // Also the search palette's order. Alternative orders are local to the
+  // sidebar lists, so they cannot change which matches make the search cap.
   const ordered = sessions.slice().sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
   });
+  const index = sessionsByKey(sessions);
   for (const session of ordered) {
     const { engine, sessionId, workspacePath, pinned, updatedAt } = session;
-    const id = sessionKey(engine, sessionId, workspacePath);
+    const id = catalogThreadId(index, sessionKey(engine, sessionId, workspacePath), workspacePath);
     if (hidden.has(id)) continue;
     const threads = bucket(rows, workspacePath);
     bucket(positions, id).push({ path: workspacePath, index: threads.length });
     threads.push({
-      id, engine, pinned, label: sessionTitle(session, untitled), time: updatedAt,
+      id, engine, pinned, label: sessionTitle(session, untitled), time: updatedAt, createdAt: session.createdAt,
       streaming: false, retrying: false, unseen: false,
     });
   }
@@ -70,6 +74,7 @@ function isEmpty(s: SessionMeta) {
 function withActivity(
   { rows, positions }: ReturnType<typeof indexThreads>,
   { streamingByKey, retryingByKey, unseen }: SidebarData,
+  owners: Map<string, string>,
 ) {
   const active = new Set([...Object.keys(streamingByKey), ...Object.keys(retryingByKey), ...Object.keys(unseen)]);
   const changed = new Map<string, AiChatThread[]>();
@@ -77,7 +82,7 @@ function withActivity(
     const streaming = streamingByKey[id] === true;
     const retrying = retryingByKey[id] === true;
     if (!streaming && !retrying && !unseen[id]) continue;
-    for (const { path, index } of positions.get(id) ?? []) {
+    for (const { path, index } of positions.get(owners.get(id) ?? id) ?? []) {
       let threads = changed.get(path);
       if (!threads) {
         threads = rows.get(path)!.slice();
@@ -95,21 +100,36 @@ function useThreads(data: SidebarData, t: TFunction, language: string) {
   const drafts = useShallow((tabs: SidebarData["openTabs"]) =>
     tabs.filter(tab => tab.sessionId === null),
   )(openTabs);
+  const index = sessionsByKey(sessions);
+  const collisions = catalogCollisionKeys(sessions);
   const empty = useMemo(() => new Set(sessions.filter(isEmpty).map(s =>
-    sessionKey(s.engine, s.sessionId, s.workspacePath),
-  )), [sessions]);
+    catalogThreadId(index, sessionKey(s.engine, s.sessionId, s.workspacePath), s.workspacePath),
+  )), [sessions, index]);
+  // A live key can own at most one catalog row. Unattributed activity must
+  // neither light up both rows nor reveal an unrelated empty local file.
+  const owners = useChatStore(useShallow(s => {
+    const result = new Map<string, string>();
+    for (const key of collisions) {
+      const source = s.bySession[key]?.historySource;
+      if (!source) continue;
+      const id = catalogThreadId(index, key, source.workspacePath);
+      const row = index.get(id);
+      if (row && matchesHistorySource(row, source)) result.set(key, id);
+    }
+    return result;
+  }));
   // A stream flush should only examine the open histories, even if the
   // scanner found thousands of header-only files.
   const revealed = useChatStore(useShallow(s => empty.size ? [
     ...Object.keys(s.bySession).filter(key => s.bySession[key].messages.length),
     ...Object.keys(s.streamingByKey), ...Object.keys(s.retryingByKey),
-  ].filter(key => empty.has(key)) : []));
+  ].map(key => owners.get(key) ?? key).filter(key => empty.has(key)) : []));
   const catalog = useMemo(() => {
     const hidden = new Set(empty);
     for (const id of revealed) hidden.delete(id);
     return indexThreads(sessions, drafts, hidden, t);
   }, [sessions, drafts, empty, revealed, t, language]);
-  return useMemo(() => withActivity(catalog, data), [catalog, streamingByKey, retryingByKey, unseen]);
+  return useMemo(() => withActivity(catalog, data, owners), [catalog, streamingByKey, retryingByKey, unseen, owners]);
 }
 
 function partitionWorkspaces(workspaces: Workspace[], groups: SidebarData["workspaceGroups"]) {
@@ -193,7 +213,7 @@ export function useChatSidebarRepos(
     if (ungrouped.length && sections.length) sections.unshift({ id: null, name: "", repos: ungrouped });
     const first = sections.find(section => section.repos.length)?.repos[0] ?? repos[0];
     if (first) first.defaultOpen = true;
-    return { repos, sections: sections.length ? sections : undefined };
+    return { repos, sections: sections.length ? sections : undefined, firstWorkspaceId: first?.id };
   }, [visibleWorkspaces, workspaceGroups, workspaceAliases, threadLimit, threadsFor, uiHooks]);
-  return { ...tree, archivedRepos, archivedIds, visibleWorkspaces };
+  return { ...tree, archivedRepos };
 }

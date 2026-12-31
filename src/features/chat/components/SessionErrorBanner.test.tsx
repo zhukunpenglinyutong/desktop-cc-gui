@@ -147,7 +147,14 @@ it.each(["empty", "editing", "edited-later"])("only offers the exact unsent inpu
   const before = useChatStore.getState();
   expect(before.drafts[key]).toBe(mode === "empty" ? "未发出 🙂" : "新草稿");
   expect(before.composerAttachments[key].images).toEqual([mode === "empty" ? "failed.png" : "new.png"]);
-  expect(before.bySession[key].messages).toHaveLength(mode === "editing" ? 1 : 0);
+  expect(before.bySession[key].messages).toHaveLength(0);
+  expect(before.bySession[key].queue).toEqual(mode === "editing" ? [
+    expect.objectContaining({
+      text: "未发出 🙂", images: ["failed.png"], computerUse: false, manualOnly: true,
+      source: expect.objectContaining({ provider: channel.providerId }),
+    }),
+    pending,
+  ] : [pending]);
   await click("用当前渠道续聊");
   await click("创建分支");
   const after = useChatStore.getState();

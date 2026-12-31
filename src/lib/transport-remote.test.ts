@@ -278,6 +278,16 @@ it("releases concurrent callers when the first connection closes before opening 
   expect(await serverVersion()).toBe("recovered");
 });
 
+it("does not reconnect a disposed page after a delayed disconnect", async () => {
+  vi.useFakeTimers();
+  const { socket } = await openBridge();
+  socket.close();
+  await vi.advanceTimersByTimeAsync(0);
+  vi.stubGlobal("window", { closed: true });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(FakeWebSocket.instances).toHaveLength(1);
+});
+
 it("negotiates text on reconnect after browser decompression fails and preserves text frames already received", async () => {
   vi.useFakeTimers();
   vi.stubGlobal("DecompressionStream", class {

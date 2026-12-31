@@ -1,9 +1,10 @@
-import { Harness, sidebar } from "./use-chat-sidebar-fixture";
+import { Harness, sidebar, sidebarPlatform } from "./use-chat-sidebar-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
+import { moveComposerState } from "./store/attachments";
 import { UNBOUND_DRAFT_KEY } from "./store/persistence";
 import * as platform from "@/lib/platform";
 
@@ -237,5 +238,145 @@ describe("首启草稿迁移", () => {
     expect(drafts["new:codex:/ws/a"]).toBe("这个会话自己的草稿");
     expect(drafts["new:codex:/ws/b"]).toBe("无归属");
     expect(UNBOUND_DRAFT_KEY in drafts).toBe(false);
+  });
+});
+
+describe("空分组添加并新建会话", () => {
+  const g = { id: "online", name: "线上服务器", sortOrder: 0 };
+  const picked = { id: "persisted", path: "/srv/prod", name: "prod", groupId: null, lastOpenedAt: null, sortOrder: null };
+  const old = { ...picked, id: "old", path: "/old" };
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    useChatStore.setState({
+      active: null, activeEngine: "codex", workspaces: [old], sessions: [], openTabs: [],
+      archivedWorkspaces: [], workspaceGroups: [g], actionError: null,
+    });
+    vi.mocked(platform.pickDirectory).mockResolvedValue(picked.path);
+    vi.mocked(ipc.listWorkspaces).mockResolvedValue([old, picked]);
+    vi.mocked(ipc.addWorkspace).mockResolvedValue({ ...picked, id: "provisional" });
+    container = document.createElement("div");
+    root = createRoot(container);
+    await act(async () => root.render(<Harness />));
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    sidebarPlatform.isWeb = false;
+    useChatStore.setState({ workspaceGroups: [], archivedWorkspaces: [] });
+  });
+
+  it("新建分组只更新侧栏，不在旧工作区建草稿", async () => {
+    expect(sidebar.handleCreateGroup("  线上服务器  ")).toBeTruthy();
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+    await act(async () => { expect(sidebar.handleCreateGroup("  测试环境  ")).toBeNull(); });
+    const created = sidebar.sections?.find(section => section.name === "测试环境");
+    expect(created?.id).toBeTruthy();
+    expect(created?.repos).toEqual([]);
+    expect(platform.pickDirectory).not.toHaveBeenCalled();
+    expect(platform.pickDirectories).not.toHaveBeenCalled();
+    expect(useChatStore.getState().openTabs).toHaveLength(0);
+  });
+
+  it("新建分组保存期间打开会话，回执不抢走前台", async () => {
+    const saved = Promise.withResolvers<void>();
+    vi.mocked(ipc.updateAppSettings).mockReturnValueOnce(saved.promise);
+    await act(async () => { sidebar.handleCreateGroup("测试环境"); });
+    await act(async () => sidebar.handleNewSession());
+    const active = useChatStore.getState().active;
+    expect(active?.workspacePath).toBe(old.path);
+    await act(async () => saved.resolve());
+    expect(sidebar.sections?.some(s => s.name === "测试环境")).toBe(true);
+    expect(useChatStore.getState().active).toBe(active);
+  });
+
+  it("只剩空分组和已归档目录时，全局新建直接登记目录并打开会话", async () => {
+    act(() => useChatStore.setState({ archivedWorkspaces: [old.id] }));
+    vi.mocked(platform.pickDirectories).mockResolvedValueOnce([picked.path]);
+    await act(async () => sidebar.handleNewSession());
+    expect(platform.pickDirectories).toHaveBeenCalledOnce();
+    expect(ipc.setWorkspaceGroup).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active?.workspacePath).toBe(picked.path);
+  });
+
+  it("网页端直接使用已有目录，空组或无可用目录时不弹本地选择框", async () => {
+    sidebarPlatform.isWeb = true;
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().active?.workspacePath).toBe(old.path);
+    await act(async () => sidebar.handleGroupAction(g.id, "newSession"));
+    act(() => useChatStore.setState({ archivedWorkspaces: [old.id], active: null, openTabs: [] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(platform.pickDirectory).not.toHaveBeenCalled();
+    expect(platform.pickDirectories).not.toHaveBeenCalled();
+    expect(useChatStore.getState().openTabs).toEqual([]);
+  });
+
+  it("先用重新读取的 id 归组，成功后才打开对应目录", async () => {
+    const saved = Promise.withResolvers<void>();
+    vi.mocked(ipc.setWorkspaceGroup).mockReturnValueOnce(saved.promise);
+    await act(async () => { sidebar.handleGroupAction(g.id, "newSession"); });
+    expect(ipc.setWorkspaceGroup).toHaveBeenCalledExactlyOnceWith(picked.id, g.id);
+    expect(useChatStore.getState().active).toBeNull();
+    await act(async () => saved.resolve());
+    expect(useChatStore.getState().active?.workspacePath).toBe(picked.path);
+    expect(sidebar.revealWorkspace?.id).toBe(picked.id);
+    expect(sidebar.sections?.find(s => s.id === g.id)?.repos[0].id).toBe(picked.id);
+  });
+
+  it("重复点击只选择一次，转到其他会话后迟到的目录回执不登记、不抢焦点", async () => {
+    const response = Promise.withResolvers<string | null>();
+    vi.mocked(platform.pickDirectory).mockReturnValueOnce(response.promise);
+    act(() => {
+      sidebar.handleGroupAction(g.id, "newSession");
+      sidebar.handleGroupAction(g.id, "newSession");
+      sidebar.handleNewSessionInWorkspace(old.id);
+    });
+    await act(async () => response.resolve(picked.path));
+    expect(platform.pickDirectory).toHaveBeenCalledTimes(1);
+    expect(ipc.addWorkspace).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active?.workspacePath).toBe(old.path);
+  });
+
+  it.each([true, false])("首条消息取得正式会话 ID 时保留目录选择，主动切换则取消（迁移 %s）", async (adopting) => {
+    const pending = { engine: "codex", sessionId: null, workspacePath: old.path };
+    const native = { ...pending, sessionId: "native" };
+    act(() => useChatStore.setState({ active: pending, openTabs: [pending] }));
+    const response = Promise.withResolvers<string | null>();
+    vi.mocked(platform.pickDirectory).mockReturnValueOnce(response.promise);
+    act(() => { sidebar.handleGroupAction(g.id, "newSession"); });
+    act(() => useChatStore.setState(s => ({
+      active: native, openTabs: [native],
+      ...(adopting ? moveComposerState(s, "new:codex:/old", "codex/native") : {}),
+    })));
+    await act(async () => response.resolve(picked.path));
+    expect(ipc.addWorkspace).toHaveBeenCalledTimes(adopting ? 1 : 0);
+    expect(useChatStore.getState().active?.workspacePath).toBe(adopting ? picked.path : old.path);
+  });
+
+  it("目录对话框取消时保留原会话，不在其他目录新建", async () => {
+    const active = { engine: "codex", sessionId: "previous", workspacePath: old.path };
+    act(() => useChatStore.setState({ active, openTabs: [active] }));
+    vi.mocked(platform.pickDirectory).mockResolvedValueOnce(null);
+    await act(async () => sidebar.handleGroupAction(g.id, "newSession"));
+    expect(ipc.addWorkspace).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active).toBe(active);
+    expect(useChatStore.getState().openTabs).toEqual([active]);
+  });
+
+  it("归组失败时不新建会话，不偷偷回退到之前的工作区", async () => {
+    vi.mocked(ipc.setWorkspaceGroup).mockRejectedValueOnce(new Error("cannot move"));
+    await act(async () => sidebar.handleGroupAction(g.id, "newSession"));
+    expect(useChatStore.getState().actionError).toContain("cannot move");
+    expect(useChatStore.getState().active).toBeNull();
+    expect(sidebar.sections?.find(s => s.id === g.id)?.repos).toEqual([]);
+    expect(useChatStore.getState().openTabs).toEqual([]);
+  });
+
+  it("添加已有工作区不能擅自移动其会话", async () => {
+    vi.mocked(platform.pickDirectory).mockResolvedValueOnce(old.path);
+    await act(async () => sidebar.handleGroupAction(g.id, "newSession"));
+    expect(ipc.addWorkspace).not.toHaveBeenCalled();
+    expect(ipc.setWorkspaceGroup).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toBeTruthy();
+    expect(useChatStore.getState().active).toBeNull();
   });
 });

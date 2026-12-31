@@ -174,6 +174,71 @@ impl RemoteFetch {
     }
 }
 
+pub(super) struct FetchedRemoteTranscript {
+    dir: PathBuf,
+    fetch: RemoteFetch,
+    raw: String,
+}
+
+impl std::fmt::Debug for FetchedRemoteTranscript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedRemoteTranscript")
+            .field("path", &self.fetch.path)
+            .finish()
+    }
+}
+
+impl FetchedRemoteTranscript {
+    pub(super) fn store_blocking(self, engine: &str, session_id: &str) -> Result<PathBuf, String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(self.raw.trim())
+            .map_err(|e| format!("远程转录本解码失败: {e}"))?;
+        drop(self.raw);
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+        self.fetch.store(engine, session_id, &bytes)?;
+        drop(bytes);
+        Ok(self.fetch.path)
+    }
+}
+
+/// Validate `remote_path` and pull the raw transcript over the workspace's
+/// remote transport with ticket ordering and bounded transfer size. Blocking
+/// decoding, cache writes, and parsing stay together in the caller's single
+/// `spawn_blocking` task.
+pub(super) async fn fetch_remote_session_bytes(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    engine: &str,
+    session_id: &str,
+    remote_path: &str,
+) -> Result<FetchedRemoteTranscript, String> {
+    use sha2::Digest as _;
+    if !is_plausible_remote_session_path(engine, remote_path) {
+        return Err(format!("远程会话路径不合法: {remote_path}"));
+    }
+    let transport = crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
+        .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let dir = crate::paths::app_home().join("remote-sessions");
+    let digest = sha2::Sha256::digest(format!(
+        "{workspace_path}|{engine}|{session_id}|{remote_path}"
+    ));
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
+    let suffix = if compressed_codex {
+        "jsonl.zst"
+    } else {
+        "jsonl"
+    };
+    // 远端 I/O 之前登记请求，避免先发后到的响应覆盖已经发布的新版。
+    let fetch = RemoteFetch::begin(dir.join(format!("{name}.{suffix}")));
+    let script = remote_session_fetch_script(remote_path);
+    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
+    let raw =
+        crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap)
+            .await?;
+    Ok(FetchedRemoteTranscript { dir, fetch, raw })
+}
+
 /// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
 /// 上报;这里经引擎 spawn 同一套远程通道 `base64` 拉回转录本,落到本机缓存
 /// 文件后复用既有解析/分页/子代理折叠。缓存文件仅在内容有变化时重写(stat
@@ -189,48 +254,109 @@ pub async fn load_remote_session_page(
     before_seq: Option<i64>,
     force_reload: Option<bool>,
 ) -> Result<SessionPage, String> {
-    use sha2::Digest as _;
-    if !is_plausible_remote_session_path(&engine, &remote_path) {
-        return Err(format!("远程会话路径不合法: {remote_path}"));
-    }
-    let transport =
-        crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
-            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
-    let dir = crate::paths::app_home().join("remote-sessions");
-    let digest = sha2::Sha256::digest(format!(
-        "{workspace_path}|{engine}|{session_id}|{remote_path}"
-    ));
-    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
-    let suffix = if compressed_codex {
-        "jsonl.zst"
-    } else {
-        "jsonl"
-    };
-    // 远端 I/O 之前登记请求，避免先发后到的响应覆盖已经发布的新版。
-    let fetch = RemoteFetch::begin(dir.join(format!("{name}.{suffix}")));
-    let script = remote_session_fetch_script(&remote_path);
-    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
-    let raw =
-        crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap)
-            .await?;
+    let fetched = fetch_remote_session_bytes(
+        &state.db,
+        &workspace_path,
+        &engine,
+        &session_id,
+        &remote_path,
+    )
+    .await?;
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(raw.trim())
-            .map_err(|e| format!("远程转录本解码失败: {e}"))?;
-        drop(raw);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
-        fetch.store(&engine, &session_id, &bytes)?;
-        drop(bytes);
+        let cache_path = fetched.store_blocking(&engine, &session_id)?;
         remote_session_page_blocking(
             &db,
             &engine,
             &session_id,
-            &fetch.path,
+            &cache_path,
             limit,
             before_seq,
             force_reload.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(super) fn load_all_remote_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    cache_path: &Path,
+) -> Result<Vec<Message>, String> {
+    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
+    // A remote cwd need not equal its local transport workspace.
+    crate::history::extract::export_line_messages(
+        engine,
+        cache_path,
+        &accepted_frames,
+        session_id,
+        |_| Ok(true),
+    )
+}
+
+/// Read the complete parsed message list of a local or remote session for
+/// full-transcript export, bypassing the timeline's per-page count and byte
+/// budget while preserving `accepted_internal_frames` filtering. Remote
+/// sessions pull the transcript once instead of once per page.
+#[tauri::command]
+pub async fn load_all_session_messages(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    workspace_path: Option<String>,
+    remote_path: Option<String>,
+    expected_file_path: Option<String>,
+) -> Result<Vec<Message>, String> {
+    if remote_path
+        .as_ref()
+        .is_some_and(|path| path.trim().is_empty())
+    {
+        return Err("export_source_mismatch".into());
+    }
+    let remote = remote_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(remote_path) = remote {
+        let workspace_path = workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "远程会话缺少工作区路径".to_string())?
+            .to_string();
+        let fetched = fetch_remote_session_bytes(
+            &state.db,
+            &workspace_path,
+            &engine,
+            &session_id,
+            &remote_path,
+        )
+        .await?;
+        let db = Arc::clone(&state.db);
+        return tauri::async_runtime::spawn_blocking(move || {
+            let cache_path = fetched.store_blocking(&engine, &session_id)?;
+            load_all_remote_session_messages_blocking(&db, &engine, &session_id, &cache_path)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = workspace_path
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Missing export workspace".to_string())?;
+        load_all_session_messages_blocking(
+            &db,
+            &engine,
+            &session_id,
+            &workspace,
+            expected_file_path
+                .as_deref()
+                .ok_or("export_source_mismatch")?,
         )
     })
     .await

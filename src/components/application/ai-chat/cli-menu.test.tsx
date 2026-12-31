@@ -133,6 +133,19 @@ describe("CliMenu flyout switching", () => {
     });
   };
 
+  it("keeps the open model menu anchored without fixing the minimum width of a split pane", async () => {
+    await render("codex");
+    const chip = container.querySelector<HTMLButtonElement>("button")!;
+    Object.defineProperty(chip, "offsetWidth", { configurable: true, value: 294 });
+    await openMenu();
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+    expect(chip.style.flexBasis).toBe("294px");
+    expect(chip.style.minWidth).toBe("");
+    await openMenu();
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    expect(chip.style.flexBasis).toBe("");
+  });
+
   it("底部入口提示保留完整模型名称和不同的模型 ID", async () => {
     act(() => root.render(
       <CliMenu

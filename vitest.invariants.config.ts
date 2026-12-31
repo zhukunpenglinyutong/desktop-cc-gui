@@ -5,6 +5,11 @@ import base from "./vitest.config";
 // Keep these explicit. A renamed regression must not silently fall out of PR checks.
 const include = [
   "src/components/application/ai-chat/create-root-cache-store.test.ts",
+  "src/components/application/ai-chat/message-queue.test.tsx",
+  "src/features/chat/queued-edit.test.ts",
+  "src/features/chat/queued-recovery-controls.test.tsx",
+  "src/features/chat/queued-recovery-safety.test.ts",
+  "src/features/chat/queued-review.test.ts",
   "src/components/application/ai-chat/slash-command-menu.test.tsx",
   "src/features/bots/bot-avatar-view.test.tsx",
   "src/features/chat/active-monitor.test.ts",
@@ -46,6 +51,7 @@ const include = [
   "src/features/chat/plan-review-ui.test.tsx",
   "src/features/chat/plan-review-mode.test.tsx",
   "src/features/chat/store/session-ownership.test.ts",
+  "src/features/chat/store/codex-input-recovery.test.ts",
   "src/features/chat/queue-drain.test.ts",
   "src/features/chat/queue-preparation.test.ts",
   "src/features/chat/session-model-memory.test.ts",
@@ -55,6 +61,7 @@ const include = [
   "src/features/chat/store.test.ts",
   "src/features/chat/store-closed-tabs.test.ts",
   "src/features/chat/store-messaging.test.ts",
+  "src/features/chat/queue-stop-ownership.test.ts",
   "src/features/chat/store-compact.test.ts",
   "src/features/chat/store-refresh.test.ts",
   "src/features/chat/store-reload.test.ts",

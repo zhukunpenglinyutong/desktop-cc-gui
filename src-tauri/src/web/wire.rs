@@ -51,9 +51,12 @@ impl Encoding {
         }
     }
 
-    async fn response(self, command: &str, text: String) -> Message {
+    pub(super) async fn response(self, command: &str, text: String) -> Message {
         if !matches!(self, Self::Gzip)
-            || !matches!(command, "load_session_page" | "load_remote_session_page")
+            || !matches!(
+                command,
+                "load_session_page" | "load_remote_session_page" | "load_all_session_messages"
+            )
             || !(MIN_GZIP_BYTES..=MAX_GZIP_BYTES).contains(&text.len())
         {
             return Message::Text(text.into());
@@ -157,6 +160,10 @@ mod tests {
             .read_to_string(&mut decoded)
             .unwrap();
         assert_eq!(decoded, original);
+        assert!(matches!(
+            Encoding::Gzip.response("load_all_session_messages", original.clone()).await,
+            Message::Binary(compressed) if compressed.len() < original.len()
+        ));
         for (encoding, command, text) in [
             (Encoding::Legacy, "load_session_page", original.clone()),
             (Encoding::Gzip, "list_sessions", original),

@@ -2,6 +2,7 @@ import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { sessionKey } from "./persistence";
+import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
   stoppingRuns,
@@ -265,7 +266,16 @@ function deferEvent(
     return true;
   }
   const stopping = interruptingRunTerminals.get(event.runId);
+  if (stopping && event.kind === "turn_resumed" && stopping.length) {
+    const last = stopping[stopping.length - 1];
+    if (event.seq > last.seq && last.kind === "done") stopping.length = 0;
+    return true;
+  }
   if (stopping && (event.kind === "done" || event.kind === "error")) {
+    if (uncertainOpenCodeResult(event)) {
+      const owner = runRouting.get(event.runId);
+      if (owner) onWarn(event, owner, deps);
+    }
     stopping.push(event);
     return true;
   }
@@ -363,6 +373,7 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   if (key) touchRun(event.runId);
   if (!key && event.sessionId) {
     key = sessionKey(event.engine, event.sessionId, "");
+    if (ambiguousEventSource(state, key)) return;
   }
   if (!key) {
     if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {

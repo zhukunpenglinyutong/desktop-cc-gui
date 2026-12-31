@@ -224,6 +224,10 @@ function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatS
   return async (session) => {
     const { engine, sessionId, workspacePath } = session;
     const key = sessionKey(engine, sessionId, workspacePath);
+    if (get().sessions.some((row) => row.engine === engine && row.sessionId === sessionId && !sameSessionTarget(row, session))) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return;
+    }
     if (get().streamingByKey[key]) {
       set({ actionError: i18n.t("chat.archiveRunning") });
       return;
@@ -264,10 +268,9 @@ function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatS
 
 function createDeleteSession({ set, get, forgetClosedTab, removeTab }: SessionDeps): ChatStore["deleteSession"] {
   return async (engine, sessionId, confirmed) => {
-    const meta = get().sessions.find(
-      (x) => x.engine === engine && x.sessionId === sessionId,
-    );
-    if (confirmed && (!meta || !sameSessionTarget(meta, confirmed))) {
+    const candidates = get().sessions.filter((x) => x.engine === engine && x.sessionId === sessionId);
+    const meta = candidates[0];
+    if (candidates.length > 1 || (confirmed && (!meta || !sameSessionTarget(meta, confirmed)))) {
       set({ actionError: i18n.t("chat.sessionDeleteTargetChanged") });
       return;
     }

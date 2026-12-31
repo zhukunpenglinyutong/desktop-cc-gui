@@ -15,7 +15,7 @@ import { useRelativeTime } from "@/features/chat/use-relative-time";
 import { useDragSource } from "@/features/chat/split/drag";
 import { sessionFromThreadId } from "@/features/chat/split/store";
 import { cx } from "@/utils/cx";
-import { engineDisplayName, groupThreadsByEngine, threadMatchesEngines, useSessionEngineFilterView } from "@/components/application/ai-chat/session-engine-filter";
+import { engineDisplayName, groupThreadsByEngine, sortSidebarThreads, threadMatchesEngines, useSessionEngineFilterView } from "@/components/application/ai-chat/session-engine-filter";
 import { SidebarDisclosure } from "./sidebar-disclosure";
 import { ThreadStatusDot } from "./repo-status";
 
@@ -77,7 +77,7 @@ function ThreadHoverActions({
   );
 }
 
-/** Chat row under an open repo — indented 36px, relative-time chip on the
+/** Chat row under an open repo — indented 36px, timestamp chip on the
  *  right, hover action icons (pin / rename / delete; archive lives in the
  *  right-click menu only). */
 function ThreadItem({
@@ -85,6 +85,7 @@ function ThreadItem({
   label,
   engine,
   time: timestamp,
+  createdAt,
   pinned = false,
   isSelected = false,
   streaming = false,
@@ -109,7 +110,20 @@ function ThreadItem({
   // 拖到中心区 = 分屏（边=切分到那一侧，中心=替换/互换）：会话在按下时才查，
   // 免得每一行都订阅整个会话列表。
   const { t } = useTranslation();
-  const time = useRelativeTime(timestamp);
+  const { sortBy } = useSessionEngineFilterView();
+  const byCreation = sortBy === "createdAt";
+  const time = useRelativeTime(byCreation ? createdAt ?? null : timestamp, byCreation ? "calendar" : "relative");
+  const title = useMemo(() => {
+    const lines = [label];
+    if (filteredOut) lines.push(t("chat.engineFilterKeptActive"));
+    if (createdAt && Number.isFinite(createdAt)) {
+      lines.push(`${t("chat.sessionSortCreated")}　${new Date(createdAt).toLocaleString()}`);
+    }
+    if (typeof timestamp === "number" && timestamp && Number.isFinite(timestamp)) {
+      lines.push(`${t("chat.sessionSortUpdated")}　${new Date(timestamp).toLocaleString()}`);
+    }
+    return lines.join("\n");
+  }, [label, filteredOut, t, createdAt, timestamp]);
   const startDrag = useDragSource(
     useCallback(() => {
       const session = sessionFromThreadId(id);
@@ -151,7 +165,7 @@ function ThreadItem({
             the row truncates it (same pattern as the repo row below). */}
         <span
           className="min-w-0 flex-1 truncate text-body-2-medium text-text-secondary"
-          title={filteredOut ? `${label}\n${t("chat.engineFilterKeptActive")}` : label}
+          title={title}
         >
           {pinned && (
             <Pin
@@ -363,7 +377,11 @@ function useThreadPage({
     setPrevExpanded(expanded);
     if (expanded) setPage(0);
   }
-  const { hidden, grouped } = useSessionEngineFilterView();
+  const { hidden, grouped, sortBy, direction } = useSessionEngineFilterView();
+  const ordered = useMemo(
+    () => sortSidebarThreads(threads, sortBy, direction),
+    [threads, sortBy, direction],
+  );
   const filtering = hidden.length > 0;
   // 换筛选从第一页重新开始，免得「没有符合筛选的会话」旁边还挂着「收起」。
   const [prevHidden, setPrevHidden] = useState(hidden);
@@ -375,13 +393,13 @@ function useThreadPage({
   const shownThreads = useMemo(
     () =>
       filtering
-        ? threads.filter(
+        ? ordered.filter(
             (thread) =>
               threadMatchesEngines(thread, hidden) ||
               (thread.id !== undefined && thread.id === activeThreadId),
           )
-        : threads,
-    [threads, hidden, filtering, activeThreadId],
+        : ordered,
+    [ordered, hidden, filtering, activeThreadId],
   );
   const engineGroups = useMemo(
     () => (grouped ? groupThreadsByEngine(shownThreads) : []),

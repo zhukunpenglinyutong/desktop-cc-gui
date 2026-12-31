@@ -166,24 +166,32 @@ describe("editing queued messages", () => {
     const secondPath = "/tmp/another";
     await selectSession(tab.engine, tab.sessionId, tab.workspacePath);
     const id = waitForHeadEdit();
+    const second = { ...tab, workspacePath: secondPath };
     await selectSession(tab.engine, tab.sessionId, secondPath);
-    await send("B", ["b.png"]);
+    expect(useChatStore.getState().active).toMatchObject(tab);
+    // Older saved layouts can have both tabs despite the selection guard.
+    useChatStore.setState({ active: second, openTabs: [tab, second] });
+    await send("B", ["b.png"], undefined, second);
     expect(ipc.sendMessage).not.toHaveBeenCalled();
     if (order === "reordered") moveTab(tab.engine, tab.sessionId, secondPath, 0);
 
-    finishQueuedEdit(id, true, key);
+    finishQueuedEdit(id, true, key, tab);
     const first = await sent(1);
     expect(first).toMatchObject({ ...tab, prompt: "A2", imagePaths: ["a.png"] });
     if (order === "closed first") closeTab(tab.engine, tab.sessionId, tab.workspacePath);
     if (order === "closed second") closeTab(tab.engine, tab.sessionId, secondPath);
     finishTurn(first.runId);
-    if (order === "closed second") {
-      await nextTask();
-      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
-      expect(queue()).toMatchObject([{ text: "B", images: ["b.png"], manualOnly: true }]);
-      await selectSession(tab.engine, tab.sessionId, secondPath);
-      await useChatStore.getState().sendQueuedNow(queue()[0].id, key);
-    }
+    await nextTask();
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    expect(queue()).toMatchObject([{ text: "B", images: ["b.png"], source: { workspacePath: secondPath } }]);
+    if (order === "closed second") expect(queue()[0].manualOnly).toBe(true);
+    // Only the confirmed history source can adopt the remaining prompt.
+    const current = useChatStore.getState().bySession[key];
+    useChatStore.setState(s => ({
+      active: second, openTabs: [second],
+      bySession: { ...s.bySession, [key]: { ...current, historySource: { workspacePath: secondPath } } },
+    }));
+    await useChatStore.getState().sendQueuedNow(queue()[0].id, key, second);
     expect(await sent(2)).toMatchObject({
       ...tab, workspacePath: secondPath, prompt: "B", imagePaths: ["b.png"],
     });

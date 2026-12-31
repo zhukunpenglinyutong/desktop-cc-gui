@@ -14,7 +14,7 @@ export { sameToolValue, type ToolMessageInput } from "./tool-patches";
  */
 
 export interface QueuedMessage {
-  source?: { engine: string; workspacePath: string; permission: string; provider?: string | null };
+  source?: { engine: string; workspacePath: string; permission: string; provider?: string | null; revision?: string | null };
   manualOnly?: boolean;
   blocked?: boolean;
   id: string;
@@ -36,6 +36,15 @@ export interface QueuedMessage {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  /** The session key alone cannot distinguish identical IDs from different workspaces. */
+  historySource?: {
+    workspacePath: string;
+    remote?: boolean;
+    remotePath?: string;
+    filePath?: string;
+    /** Only a new turn launched here may acquire its first remote route. */
+    pendingWorkspaceId?: string;
+  };
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
@@ -122,6 +131,7 @@ export interface SessionState {
   queue: QueuedMessage[];
   failedQueue?: QueuedMessage[];
   retryComposer?: boolean;
+  recoveredInput?: Pick<QueuedMessage, "source" | "text" | "images" | "computerUse">;
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;
@@ -356,6 +366,12 @@ export function trackUnackedSend(key: string, runId: string): () => void {
   return () => {
     unackedSends.delete(entry);
   };
+}
+
+export function preparingRun(key: string) {
+  for (const send of unackedSends) {
+    if (send.key === key && !runRouting.has(send.runId) && !settledRuns.has(send.runId)) return send.runId;
+  }
 }
 
 /** True while a send to this session still waits for its acknowledgment. */

@@ -7,6 +7,7 @@ import {
   SettingsCard,
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
+import { GroupNameEditor } from "@/components/application/ai-chat/workspace-group-name-editor";
 import { WorkspaceSortableList } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Button } from "@/components/base/buttons/button";
 import { ConfirmDialog } from "@/components/dialogs";
@@ -14,7 +15,7 @@ import type { WorkspaceGroup } from "@/lib/ipc";
 import { useChatStore, sortedWorkspaceGroups } from "@/features/chat/store";
 import { ROW } from "./CliChannelRow";
 import { GrantedRootsCard } from "./GrantedRootsCard";
-import { GroupNameEditor, GroupRow } from "./WorkspaceGroupRow";
+import { GroupRow } from "./WorkspaceGroupRow";
 import { WorkspaceProjectsCard } from "./WorkspaceProjectsCard";
 
 function useWorkspaceGroups() {
@@ -173,7 +174,6 @@ function WorkspaceGroupsPanel({ groups, feedback, editor }: {
           {adding && (
             <div className={ROW}>
               <GroupNameEditor
-                placeholder={t("settings.newGroupPlaceholder")}
                 submitLabel={t("common.create")}
                 onCommit={commitCreate}
                 onCancel={() => setAdding(false)}

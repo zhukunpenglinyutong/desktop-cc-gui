@@ -125,3 +125,72 @@ async fn branch_worktrees_record_the_checked_out_commit_instead_of_parent_head()
         assert_eq!(repo.head().unwrap().target(), Some(tip));
     }
 }
+
+#[tokio::test]
+async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease() {
+    use crate::history::reader::{attach_worktree, upsert_workspace};
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    init_repo(&root);
+    let db = Arc::new(crate::db::Db::open_at(&scratch.join("app.db")).unwrap());
+    let parent = upsert_workspace(&db, &root.to_string_lossy(), None, None, None).unwrap();
+    let dir = scratch.join("real-dir");
+    std::fs::create_dir(&dir).unwrap();
+    let target = dir.join("feature");
+    let args = create_args(&root, "feature", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let mut entries = list_worktrees_cli(&root).await.unwrap();
+    discovery::mark_registered(&db, &mut entries).unwrap();
+    assert!(entries[1].registered_paths.is_empty());
+    let review = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    let alias = {
+        std::os::unix::fs::symlink(&dir, scratch.join("alias")).unwrap();
+        scratch.join("alias/feature")
+    };
+    #[cfg(not(unix))]
+    let alias = dir.join(".").join("feature");
+    let lease = TargetLease::acquire(&target).unwrap();
+    assert!(registration_lease(&alias).is_err());
+    drop(lease);
+
+    // Another window attached this checkout after the user opened the dialog.
+    let meta = serde_json::json!({"worktree":{"branch":"feature"}});
+    let child = attach_worktree(
+        &db,
+        alias.to_str().unwrap(),
+        Some(meta.clone()),
+        parent.id.clone(),
+    )
+    .unwrap();
+    assert!(attach_worktree(&db, &args.worktree_path, Some(meta), parent.id).is_err());
+    discovery::mark_registered(&db, &mut entries).unwrap();
+    assert_eq!(entries[1].registered_paths, [child.path]);
+    let forced = remove_worktree(
+        Some(db.clone()),
+        args.repo_path.clone(),
+        args.worktree_path.clone(),
+        None,
+        false,
+        Some(review.revision.clone()),
+        true,
+    )
+    .await;
+    assert_eq!(forced.unwrap_err(), "WORKTREE_CHANGED");
+    let result = remove_worktree(
+        Some(db),
+        args.repo_path,
+        args.worktree_path,
+        Some(args.branch),
+        false,
+        Some(review.revision),
+        false,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "WORKTREE_CHANGED");
+    assert!(target.join("init.txt").exists());
+}

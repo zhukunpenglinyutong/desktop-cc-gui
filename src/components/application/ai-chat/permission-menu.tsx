@@ -200,7 +200,7 @@ export function PermissionMenu({
         aria-label={t("chat.permissionLabel", { label: t(`chat.${current.labelKey}`) })}
         className={({ isHovered, isPressed, isFocusVisible }) =>
           cx(
-            "flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-full py-[5px] pr-2.5 pl-2 outline-none transition-colors duration-150 ease",
+            "flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-full py-[5px] pr-2.5 pl-2 outline-none transition-colors duration-150 ease @max-[170px]/toolbar:px-1",
             // Same surface as the model picker's hover: a step lighter than the
             // card in dark rather than darker.
             (isHovered || isPressed || isOpen) && "bg-background-primary-hover",
@@ -216,9 +216,8 @@ export function PermissionMenu({
           )}
           aria-hidden
         />
-        {/* Icon-only below md (aria-label on the trigger carries the mode);
-            keeps the composer toolbar within narrow widths. */}
-        <span className="text-body-medium whitespace-nowrap text-text-secondary max-md:hidden">
+        {/* A split can narrow the toolbar even in a wide desktop window. */}
+        <span className="text-body-medium whitespace-nowrap text-text-secondary max-md:hidden @max-[390px]/toolbar:hidden">
           {t(`chat.${current.labelKey}`)}
         </span>
       </AriaButton>

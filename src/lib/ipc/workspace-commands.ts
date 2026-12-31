@@ -65,6 +65,18 @@ export const workspaceCommands = {
       bom: bom ?? false,
       lineEnding: lineEnding ?? null,
     })),
+  /** Desktop-only Markdown export: native save dialog + direct backend write
+   *  to the user-selected destination without widening writeFile's boundary. */
+  saveMarkdownExport: (
+    title: string,
+    defaultFilename: string,
+    content: string,
+  ) =>
+    invoke<string | null>("save_markdown_export", {
+      title,
+      defaultFilename,
+      content,
+    }),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
   /** Fails when the file already exists (unlike write_file, which overwrites). */
   createFile: (path: string) => withGrantRetry(() => invoke<void>("create_file", { path })),

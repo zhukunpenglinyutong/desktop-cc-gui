@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
@@ -111,6 +111,64 @@ describe("MessageQueue", () => {
     expect(onFinishEdit).toHaveBeenCalledWith(item.id, true);
     press("Escape");
     expect(onFinishEdit).toHaveBeenLastCalledWith(item.id, false);
+  });
+
+  it.each(["ctrlKey", "metaKey"] as const)("lets application shortcuts with %s reach the window", async modifier => {
+    const onFinishEdit = vi.fn();
+    const item = { ...QUEUE[0], editText: "正在编辑" };
+    await render({ queue: [item], onEdit: vi.fn(), onFinishEdit });
+    const editor = container.querySelector("textarea")!;
+    const received: string[] = [];
+    const observe = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented) received.push(event.key);
+    };
+    window.addEventListener("keydown", observe);
+    try {
+      const press = (key: string) => editor.dispatchEvent(new KeyboardEvent("keydown", {
+        key, [modifier]: key !== "Escape", bubbles: true, cancelable: true,
+      }));
+      const shortcuts = ["f", "k", "n", "w"];
+      shortcuts.forEach(press);
+      expect(onFinishEdit).not.toHaveBeenCalled();
+      press("Enter");
+      press("Escape");
+      expect(onFinishEdit.mock.calls).toEqual([[item.id, true], [item.id, false]]);
+      expect(received).toEqual(shortcuts);
+    } finally {
+      window.removeEventListener("keydown", observe);
+    }
+  });
+
+  it("saves the committed composition when the IME omits the final input event", async () => {
+    const saved = vi.fn();
+    function EditingQueue() {
+      const [text, setText] = useState("打开");
+      return (
+        <MessageQueue
+          queue={[{ ...QUEUE[0], editText: text }]}
+          onRemove={() => {}}
+          onEdit={(_, value) => setText(value)}
+          onFinishEdit={(id, save) => { if (save) saved(id, text); }}
+        />
+      );
+    }
+    await act(async () => root.render(<EditingQueue />));
+    const editor = container.querySelector("textarea")!;
+    await act(async () => {
+      editor.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setValue.call(editor, "打开jisuanqi");
+      editor.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    expect(editor.value).toBe("打开jisuanqi");
+    await act(async () => {
+      editor.value = "打开计算器";
+      editor.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "计算器" }));
+    });
+    expect(saved).not.toHaveBeenCalled();
+    const save = [...container.querySelectorAll("button")].find(button => button.textContent === i18n.t("common.save"));
+    await act(async () => save!.click());
+    expect(saved).toHaveBeenCalledExactlyOnceWith(QUEUE[0].id, "打开计算器");
   });
 
   it.each([

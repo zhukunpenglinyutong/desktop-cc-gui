@@ -5,6 +5,7 @@ mod opencode;
 mod permissions;
 mod storage;
 pub(in crate::history) use permissions::*;
+pub(crate) use storage::stage_existing;
 pub(in crate::history) use storage::*;
 
 use base64::Engine as _;

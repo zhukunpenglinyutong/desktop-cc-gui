@@ -53,7 +53,7 @@ function QueuedMessagePreview({ item }: { item: QueuedMessage }) {
   const { t } = useTranslation();
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-2">
-      {item.computerUse && <strong className="shrink-0">{t("chat.queueComputerUse")}</strong>}
+      {item.computerUse && <strong className="max-w-full basis-full break-words @[24rem]:basis-auto">{t("chat.queueComputerUse")}</strong>}
       <span
         className="min-w-0 max-w-full flex-[1_1_6rem] truncate text-body-regular text-text-primary"
         title={item.text}
@@ -78,10 +78,9 @@ type QueuedRowProps = Pick<MessageQueueProps, "onRemove" | "onMove" | "onSendNow
   item: QueuedMessage;
   reversedIndex: number;
   count: number;
-  editing: boolean;
 };
 
-function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove, onEdit, onFinishEdit, editing }: QueuedRowProps) {
+function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove, onEdit, onFinishEdit }: QueuedRowProps) {
   const { t } = useTranslation();
   const position = count - reversedIndex;
   // Top row is the last queued message, bottom row the next to send.
@@ -102,18 +101,27 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove, on
         <textarea
           autoFocus
           onCompositionStart={event => { event.currentTarget.dataset.composing = "true"; }}
-          onCompositionEnd={event => { delete event.currentTarget.dataset.composing; }}
+          onCompositionEnd={event => {
+            delete event.currentTarget.dataset.composing;
+            if (event.currentTarget.value !== item.editText) onEdit(item.id, event.currentTarget.value);
+          }}
           rows={3}
           aria-label={t("chat.queueEdit")}
           className="w-full resize-y rounded-lg border border-separator-border bg-transparent p-2 text-body-regular text-text-primary focus-visible:outline-border-focus-ring"
           value={item.editText}
           onChange={event => onEdit(item.id, event.currentTarget.value)}
           onKeyDown={event => {
-            event.stopPropagation();
             if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
-                event.currentTarget.dataset.composing) return;
-            if (event.key === "Escape") onFinishEdit(item.id, false);
+                event.currentTarget.dataset.composing) {
+              event.stopPropagation();
+              return;
+            }
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              onFinishEdit(item.id, false);
+            }
             if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+              event.stopPropagation();
               event.preventDefault();
               if (valid) onFinishEdit(item.id, true);
             }
@@ -144,20 +152,14 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove, on
   }
   return (
     <div
-      className="group grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-background-tertiary-hover"
+      className="group grid grid-cols-[18px_minmax(0,1fr)] @[24rem]:grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-background-tertiary-hover"
     >
       <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-button-primary text-caption-2-medium text-text-white">
         {position}
       </span>
       <QueuedMessagePreview item={item} />
-      <span className="flex shrink-0 items-center gap-0.5">
-        {onEdit && onFinishEdit && !editing && (
-          <button type="button" className={REORDER_BUTTON} aria-label={t("chat.queueEdit")}
-            title={t("chat.queueEdit")} onClick={() => onEdit(item.id, item.text)}>
-            <Pencil className="size-3.5" aria-hidden />
-          </button>
-        )}
-        {onMove && !editing && count > 1 && (
+      <span className="col-span-2 flex flex-wrap items-center justify-end gap-0.5 @[24rem]:col-span-1">
+        {onMove && count > 1 && (
           <>
             <button
               type="button"
@@ -181,7 +183,13 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove, on
             </button>
           </>
         )}
-        {onSendNow && !editing && (
+        {onEdit && onFinishEdit && (
+          <button type="button" className={REORDER_BUTTON} aria-label={t("chat.queueEdit")}
+            title={t("chat.queueEdit")} onClick={() => onEdit(item.id, item.text)}>
+            <Pencil className="size-3.5" aria-hidden />
+          </button>
+        )}
+        {onSendNow && (
           <button
             type="button"
             aria-label={t("chat.queueSendNow")}
@@ -219,7 +227,7 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
   return (
     <div
       className={cx(
-        "flex flex-col rounded-2xl border border-separator-border bg-background-secondary-default shadow-dropdown",
+        "@container flex flex-col rounded-2xl border border-separator-border bg-background-secondary-default shadow-dropdown",
         className,
       )}
     >
@@ -248,11 +256,10 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
             item={item}
             reversedIndex={reversedIndex}
             count={queue.length}
-            editing={editing}
-            onEdit={onEdit}
+            onEdit={!editing || item.editText !== undefined ? onEdit : undefined}
             onFinishEdit={onFinishEdit}
-            onMove={onMove}
-            onSendNow={onSendNow}
+            onMove={editing ? undefined : onMove}
+            onSendNow={editing ? undefined : onSendNow}
             onRemove={onRemove}
           />
         ))}

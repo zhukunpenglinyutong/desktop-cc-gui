@@ -22,9 +22,11 @@ import {
 } from "./stream";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
+import { originalPrompt } from "./message-order";
 import { patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
+import { uncertainOpenCodeResult } from "./engine-terminal";
 import type { EngineEventDeps } from "./engine-events";
 import { sendPrompt as launchPrompt, type SendContext, type SendPrompt } from "./message-send";
 import { createDrainQueue, createQueueActions, createQueueState, type QueueSource, keyOfTarget } from "./message-queue-actions";
@@ -53,9 +55,12 @@ export interface MessagingDeps {
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
   subscribe: StoreSubscribe;
+  hasPendingInput?: (session: ChatStore["bySession"][string]) => boolean;
+  reservedInputs?: (session: ChatStore["bySession"][string]) => readonly import("./stream").QueuedMessage[] | undefined;
   queuePermissions?: (tab: ActiveSession, permission: ChatStore["permission"]) => {
     visible: ChatStore["permission"];
     saved: ChatStore["permission"];
+    revision?: string | null;
   };
 }
 
@@ -256,36 +261,46 @@ function settleInterruptedRun({ get, set }: InterruptContext, key: string, runId
   dropRunUsage(runId);
 }
 
-async function interruptOwnedRun(context: InterruptContext, runId: string) {
+function retryWhenRegistered(context: InterruptContext, runId: string) {
+  const send = [...context.pendingSends.values()].find(candidate => candidate.runId === runId);
+  if (!send) return false;
+  send.retryStop = async actual => {
+    try {
+      await interruptOwnedRun(context, actual, true);
+    } catch {
+      const owner = runRouting.get(actual);
+      if (owner && !context.get().bySession[owner]?.deliveryUncertain) {
+        patchSession(context.set, owner, { error: i18n.t("chat.queueStopFailed"), interrupted: true });
+      }
+    }
+  };
+  return true;
+}
+
+async function interruptOwnedRun(context: InterruptContext, runId: string, join = false) {
   const { set, get, pendingSends, replayDeps } = context;
   const originalKey = runRouting.get(runId);
   if (!originalKey) return;
-  if (stoppingRuns.has(runId) || interruptingRunTerminals.has(runId)) throw new Error("run_stop_pending");
+  const existing = interruptingRunTerminals.get(runId);
+  if (stoppingRuns.has(runId) || (existing && !join)) throw new Error("run_stop_pending");
   cancelRefreshCheck(originalKey);
-  const terminals: ChatEngineEvent[] = [];
-  interruptingRunTerminals.set(runId, terminals);
+  const terminals = existing ?? [];
+  if (!existing) interruptingRunTerminals.set(runId, terminals);
   try {
-    // Esc can arrive before spawn, even after an early session adoption.
-    // Remember it by launch ID. sendPrompt retries with the acknowledged
-    // ID if this first interrupt reaches the host before registration.
-    const launching = ownsComputerUse(get().bySession[originalKey], runId)
-      ? [...pendingSends.values()].find(send => send.runId === runId)
-      : undefined;
-    if (launching) {
-      launching.cancelled = true;
-      void ipc.interruptSession(runId).catch(() => false);
-    } else {
-      let stopped: boolean;
-      try {
-        stopped = await ipc.interruptSession(runId);
-      } catch (error) {
-        if (!terminals.length) throw error;
-        stopped = false;
-      }
-      if (!stopped && !terminals.length) throw new Error("run_stop_failed");
-    }
+    const launching = ownsComputerUse(get().bySession[originalKey], runId) && retryWhenRegistered(context, runId);
+    const stopped = await ipc.interruptSession(runId).catch(error => {
+      if (!launching && !existing && !terminals.length) throw error;
+      return false;
+    });
     const key = runRouting.get(runId);
-    if (!key) return;
+    if (!key || terminals.some(uncertainOpenCodeResult)) return;
+    if (!stopped && !terminals.length) {
+      if (!launching && !existing) throw new Error("run_stop_failed");
+      if (!launching && existing && !get().bySession[key]?.deliveryUncertain) {
+        patchSession(set, key, { error: i18n.t("chat.queueStopFailed") });
+      }
+      return;
+    }
     const pending = pendingSends.get(key);
     const computerUse = ownsComputerUse(get().bySession[key], runId);
     if (pending?.runId === runId) pending.cancelled = true;
@@ -300,8 +315,10 @@ async function interruptOwnedRun(context: InterruptContext, runId: string) {
     if (computerUse) releaseComputerUseIfIdle(get());
     if (!shared) void get().refreshSessionUsage(key);
   } finally {
-    interruptingRunTerminals.delete(runId);
-    if (terminals.length) handleEngineEvents(terminals, replayDeps);
+    if (!existing) {
+      interruptingRunTerminals.delete(runId);
+      if (terminals.length) handleEngineEvents(terminals, replayDeps);
+    }
   }
 }
 
@@ -336,8 +353,8 @@ export function createMessagingActions(
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const resolvingBots = new Set<string>();
   const queues = createQueueState(deps);
+  const { resolvingBots } = queues;
   const { launches, checkingQueue, preparing, origins, stops, sourceTab, pauseQueue, pendingStop } = queues;
   const pendingSends: SendContext["pendingSends"] = new Map();
   const sendPrompt: SendPrompt = (...args) => launchPrompt(runtime, ...args);
@@ -348,7 +365,8 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   const runtime: SendContext = {
-    get, set, queues, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+    queues,
   };
   /** Stop only the runs that owned this conversation when the user requested it. */
   async function interruptByKey(key: string, replacing = false) {
@@ -364,9 +382,12 @@ export function createMessagingActions(
       if (pendingSend.restoreUnsent) {
         pendingSend.release?.();
         pendingSend.restoreUnsent();
-        set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, false) }));
-        patchSession(set, key, { streaming: false, interrupted: true, compaction: null });
-        return true;
+        // Cancelling local preparation does not stop another client's run.
+        if (!routedRunsFor(key).length) {
+          set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, false) }));
+          patchSession(set, key, { streaming: false, interrupted: true, compaction: null, turnStartedAt: null });
+          return true;
+        }
       }
     }
     // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
@@ -396,15 +417,25 @@ export function createMessagingActions(
       deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
     );
     for (const id of terminals.keys()) interruptingRunTerminals.delete(id);
-    const ended = (index: number) => results[index] || terminals.get(deadRunIds[index])?.length ||
-      !runRouting.has(deadRunIds[index]) || (bySession && deadRunIds.length === 1);
-    const confirmed = deadRunIds.length ? deadRunIds.every((_, index) => ended(index)) : Boolean(bySession || pendingSend);
+    const ended = (index: number) => {
+      const id = deadRunIds[index];
+      const events = terminals.get(id);
+      if (events?.some(uncertainOpenCodeResult) || get().bySession[runRouting.get(id) ?? key]?.deliveryUncertain) return false;
+      return results[index] || !!events?.length || !runRouting.has(id) || (bySession && deadRunIds.length === 1);
+    };
+    const confirmed = deadRunIds.length ? deadRunIds.every((_, index) => ended(index))
+      : Boolean(bySession || pendingSend) && !get().bySession[key]?.deliveryUncertain;
     // A first turn can acquire a native session id while the stop is in flight.
     // Only settle the runs captured above, even if a newer turn shares their key.
     const completed = new Set<string>();
     deadRunIds.forEach((id, index) => {
       if (!replacing) stoppingRuns.delete(id);
-      if (replacing && !ended(index)) return;
+      if (replacing && !ended(index)) {
+        const uncertain = terminals.get(id)?.find(uncertainOpenCodeResult);
+        if (uncertain) handleEngineEvents([uncertain], replayDeps);
+        else retryWhenRegistered(runtime, id);
+        return;
+      }
       for (const [pendingKey, send] of pendingSends) {
         if (send.runId !== id) continue;
         send.cancelled = true;
@@ -419,7 +450,7 @@ export function createMessagingActions(
     if (confirmed && !completed.size) completed.add(key);
     for (const owner of completed) {
       const current = get().bySession[owner];
-      if (replacing && current?.interrupted && current.streaming && !routedRunsFor(owner).length) {
+      if (replacing && current?.interrupted && current.streaming && !pendingSends.has(owner) && !routedRunsFor(owner).length) {
         settleInterruptedSession(set, owner);
       }
       if (current && !get().bySession[owner]?.streaming) void get().refreshSessionUsage(owner);
@@ -440,7 +471,7 @@ export function createMessagingActions(
       const owner = request.currentKey();
       if (!owner) return null;
       const current = get().bySession[owner];
-      if (confirm && !stopped && current?.interrupted && current.streaming) {
+      if (confirm && !stopped && current?.interrupted && current.streaming && !current.deliveryUncertain) {
         patchSession(set, owner, { error: i18n.t("chat.queueStopFailed") });
       }
       return stopped && request.valid ? owner : null;
@@ -466,7 +497,11 @@ export function createMessagingActions(
 
     onQueueSelection(state, previous) {
       if (state.permission === previous.permission && state.openTabs === previous.openTabs &&
-          state.engines === previous.engines && state.providers === previous.providers) return;
+          state.engines === previous.engines && state.providers === previous.providers &&
+          (state.bySession === previous.bySession || !state.openTabs.some(tab => {
+            const key = keyOfTarget(tab, null);
+            return state.bySession[key]?.activeProvider !== previous.bySession[key]?.activeProvider;
+          }))) return;
       // Changing back must not re-authorize a waiting or edited message.
       for (const launch of launches) {
         const { engine, sessionId, workspacePath } = launch.target;
@@ -481,9 +516,15 @@ export function createMessagingActions(
       }
       for (const tab of state.openTabs) {
         const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
-        if (state.bySession[key]?.queue.length) keys.add(key);
+        const session = state.bySession[key];
+        if (session?.queue.length) keys.add(key);
+        const source = session?.recoveredInput?.source;
+        if (source && source.workspacePath === tab.workspacePath && source.engine === tab.engine &&
+            session.error === i18n.t("chat.retryOriginalProvider") && source.provider === queues.origin(tab).provider) {
+          patchSession(set, key, { error: null });
+        }
       }
-      for (const key of keys) pauseQueue(key, source => !sourceTab(key, source));
+      for (const key of keys) pauseQueue(key, source => !sourceTab(key, source, true));
     },
 
     send: async (prompt, images, options, target) => {
@@ -501,7 +542,7 @@ export function createMessagingActions(
       if (current?.queue.length && fromComposer) {
         // A failed delivery stays paused until the user chooses how to retry.
         if (current.deliveryUncertain || (!current.interrupted && !current.queue[0].manualOnly &&
-            !current.retryComposer && !current.codexProviderConflict)) {
+            !options?.retryInput && !current.retryComposer && !current.codexProviderConflict)) {
           get().queueMessage(prompt, images, options, session);
           if (!current.deliveryUncertain) void drainQueue(key);
           return true;
@@ -510,10 +551,15 @@ export function createMessagingActions(
       const bot = fromComposer && !prompt.startsWith("/") && getSelectedBot(session.workspacePath, session.sessionId);
       if (!bot || bot.block || current?.streaming) return sendPrompt(session, prompt, images, options);
       resolvingBots.add(key);
+      let loading = true;
+      const releaseBot = () => {
+        if (loading) resolvingBots.delete(key);
+        loading = false;
+      };
       try {
-        return await sendPrompt(session, prompt, images, options);
+        return await sendPrompt(session, prompt, images, { ...options, releaseBot });
       } finally {
-        resolvingBots.delete(key);
+        releaseBot();
       }
     },
 
@@ -525,10 +571,9 @@ export function createMessagingActions(
     resendLastUser: async (key) => {
       const s = get();
       if (s.streamingByKey[key]) return false; // a turn is already running
-      const messages = s.bySession[key]?.messages ?? [];
-      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+      const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user");
       if (!lastUser) return false;
-      const source = origins.get(lastUser);
+      const source = lastUser.localPrompt && origins.get(lastUser.localPrompt);
       const tab = sourceTab(key, source) ?? (!source && s.active && keyOfTarget(null, s.active) === key &&
         !s.openTabs.length ? s.active : undefined);
       if (!tab) {
@@ -536,7 +581,7 @@ export function createMessagingActions(
         return false;
       }
       return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-        computerUse: computerUseRows.has(lastUser),
+        computerUse: computerUseRows.has(originalPrompt(lastUser)),
       });
     },
 
@@ -544,16 +589,8 @@ export function createMessagingActions(
       if (runId !== undefined) {
         const owner = runRouting.get(runId);
         const request = owner && pendingStop(owner);
-        if (owner && request) {
-          request.valid = false;
-          if (await ipc.interruptSession(runId) && runRouting.get(runId) === owner) {
-            settleInterruptedSession(set, owner);
-            settleInterruptedRun(runtime, owner, runId);
-            releaseComputerUseIfIdle(get());
-          }
-          return;
-        }
-        return interruptOwnedRun(runtime, runId);
+        if (request) request.valid = false;
+        return interruptOwnedRun(runtime, runId, !!request);
       }
       const key = keyOfTarget(target === undefined ? get().active : target, null);
       if (!key) return;

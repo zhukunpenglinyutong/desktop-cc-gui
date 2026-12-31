@@ -19,19 +19,20 @@ const context = () => ({ sessions: 1, messages: 2, streaming: 0 });
 const settle = async () => { for (let count = 0; count < 8; count++) await Promise.resolve(); };
 
 describe("persistent diagnostic preference", () => {
-  it("waits for native preference then starts default-on sampling", async () => {
+  it("waits for a saved opt-in before starting sampling", async () => {
     dispose = initializePerformancePreference(context);
     expect(mocks.start).not.toHaveBeenCalled();
     await settle();
     expect(getPerformancePreference()).toBe(true);
     expect(mocks.start).toHaveBeenCalledTimes(1);
   });
-  it("restores disabled preference without starting and can re-enable", async () => {
+  it("stays idle when disabled and starts sampling on opt-in", async () => {
     mocks.get.mockResolvedValue(false);
     dispose = initializePerformancePreference(context);
     await settle();
     expect(mocks.start).not.toHaveBeenCalled();
     expect(getPerformancePreference()).toBe(false);
+    expect(performanceRecorder.isEnabled()).toBe(false);
     await setPerformanceEnabled(true);
     expect(mocks.start).toHaveBeenCalledTimes(1);
     performanceRecorder.count("engineEvents", 7);

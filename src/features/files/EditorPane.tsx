@@ -7,6 +7,7 @@ import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import { useTranslation } from "react-i18next";
 import type { FileContent } from "@/lib/ipc";
 import { Button } from "@/components/base/buttons/button";
+import { useIsDark } from "@/hooks/use-is-dark";
 import { cx } from "@/utils/cx";
 import { useActionFeedback } from "@/components/base/action-feedback";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
@@ -23,7 +24,7 @@ import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
 import { composerBridgeRef } from "@/features/chat/split/composer-bridge";
 import { workspaceRelativePrefix } from "./file-search";
 import { formatTextReference, isTextReferencePath } from "./text-reference";
-import { FileEditorHeader } from "./FileEditorHeader";
+import { FileEditorHeader, FilePaneControls } from "./FileEditorHeader";
 import { HtmlPreview } from "./HtmlPreview";
 import { MarkdownPreview } from "./MarkdownPreview";
 import {
@@ -53,25 +54,7 @@ const CM_LINE_SELECTION = lineNumbers({
   },
 });
 
-/** Tracks the app theme class on <html> so CodeMirror follows light/dark. */
-function useIsDark(): boolean {
-  const [dark, setDark] = useState(() =>
-    document.documentElement.classList.contains("dark"),
-  );
-  useEffect(() => {
-    const observer = new MutationObserver(() =>
-      setDark(document.documentElement.classList.contains("dark")),
-    );
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class"],
-    });
-    return () => observer.disconnect();
-  }, []);
-  return dark;
-}
-
-export function EditorPane({ path }: { path: string }) {
+export function EditorPane({ path, visible = true }: { path: string; visible?: boolean }) {
   const entry = useFilesStore((s) => s.fileStates[path]);
   const [wordWrap, setWordWrap] = useState(false);
   const [viewMode, setViewMode] = useState<{ path: string; mode: EditorViewMode } | null>(null);
@@ -86,20 +69,25 @@ export function EditorPane({ path }: { path: string }) {
     setViewMode((current) => current?.path === path ? current : null);
   }, [path]);
 
-  if (!entry || entry.loading) {
-    return <CenteredSpinner />;
-  }
-  if (entry.error) {
-    return <FileLoadError key={`${path}:${entry.error}`} path={path} entry={entry} />;
-  }
-  if (!entry.content) {
-    return <CenteredSpinner />;
+  if (!entry?.content || entry.loading || entry.error) {
+    return (
+      <>
+        <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-button-default px-3">
+          <span className="flex-1 truncate text-body-medium text-text-primary" title={path}>{name}</span>
+          <FilePaneControls />
+        </div>
+        {!entry?.loading && entry?.error
+          ? <FileLoadError key={`${path}:${entry.error}`} path={path} entry={entry} />
+          : <CenteredSpinner />}
+      </>
+    );
   }
   // Remount the editor draft on reload while keeping the view mode above it.
   return (
     <FileEditor
       key={`${entry.editorId ?? path}:${entry.loadNonce}`}
       path={path}
+      visible={visible}
       content={entry.content}
       viewMode={mode}
       onViewModeChange={changeViewMode}
@@ -186,6 +174,7 @@ function FileLoadError({ path, entry }: { path: string; entry: OpenFileState }) 
 
 interface FileEditorProps {
   path: string;
+  visible: boolean;
   content: FileContent;
   viewMode: EditorViewMode;
   onViewModeChange: (mode: EditorViewMode) => void;
@@ -298,8 +287,8 @@ function useQuoteSelection(
     const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
     const previous = drafts[key] ?? "";
     setDraft(key, previous ? `${previous}\n\n${reference}\n\n` : `${reference}\n\n`);
-    // The file tab hides the composer; bring it back so the quote is visible.
-    dismissCenterSurfaces();
+    // A full-width file gives way to the composer. A split keeps its selection in view.
+    dismissCenterSurfaces("keepSplit");
     focusComposerWhenVisible(composerBridgeRef);
   };
   return {
@@ -372,12 +361,13 @@ function useFilePreview(
   };
 }
 
-function FilePreview({ path, content, name, draft, isActiveTab, preview }: {
+function FilePreview({ path, content, name, draft, isActiveTab, focused, preview }: {
   path: string;
   content: FileContent;
   name: string;
   draft: string;
   isActiveTab: boolean;
+  focused: boolean;
   preview: ReturnType<typeof useFilePreview>;
 }) {
   const { previewReloadKey, previewSearchOpen, setPreviewSearchOpen, setPreviewScrollNode } = preview;
@@ -391,7 +381,7 @@ function FilePreview({ path, content, name, draft, isActiveTab, preview }: {
       active={isActiveTab}
       searchOpen={previewSearchOpen}
       onSearchOpenChange={setPreviewSearchOpen}
-      bindSearchShortcut={isActiveTab}
+      bindSearchShortcut={focused}
       onScrollNode={setPreviewScrollNode}
     />
   ) : (
@@ -455,9 +445,10 @@ function FileEditor(props: FileEditorProps) {
   const { path, content, viewMode, wordWrap, onToggleWordWrap } = props;
   const reloadFile = useFilesStore((s) => s.reloadFile);
   const entry = useFilesStore((s) => s.fileStates[path]);
-  // Inactive (invisible) editors stay mounted; only the visible tab may
-  // answer Cmd/Ctrl+S, or every open file would save at once.
-  const isActiveTab = useFilesStore((s) => s.activeFilePath === path);
+  // Keep the visible file mounted when focus moves to the chat. Only
+  // the focused side owns window-level shortcuts such as Cmd/Ctrl+S.
+  const isActiveTab = useFilesStore((s) => props.visible && s.activeFilePath === path);
+  const focused = useFilesStore((s) => isActiveTab && s.fileSplit?.focus !== "chat");
   const name = entry?.name ?? fileName(path);
   const isMarkdown = isMarkdownFile(name);
   const isHtml = isHtmlFile(name);
@@ -466,7 +457,7 @@ function FileEditor(props: FileEditorProps) {
   // waits for an explicit click (see editor-view-mode.ts).
   const canPreview = canPreviewFile(name, !isWeb);
 
-  const state = useEditorDraft(path, content, isActiveTab);
+  const state = useEditorDraft(path, content, focused);
   const { draft, dirty, readOnly, save, saving, saveError } = state;
   const surface = useEditorSurface(props, name, isActiveTab, Boolean(entry?.session), state);
   const { preview } = surface;
@@ -482,7 +473,7 @@ function FileEditor(props: FileEditorProps) {
   return (
     // Inactive SurfaceItems lose display:flex. Keep the Markdown scroll box
     // bounded by the tab's height even when flex-1 no longer applies.
-    <div className={cx("flex min-h-0 min-w-0 flex-1 flex-col", isMarkdown && viewMode === "preview" && "h-full")}>
+    <div className={cx("@container/editor flex min-h-0 min-w-0 flex-1 flex-col", isMarkdown && viewMode === "preview" && "h-full")}>
       <FileEditorHeader
         path={entry?.sourcePath ?? path}
         name={name}
@@ -517,6 +508,7 @@ function FileEditor(props: FileEditorProps) {
           name={name}
           draft={draft}
           isActiveTab={isActiveTab}
+          focused={focused}
           preview={preview}
         />
       ) : (

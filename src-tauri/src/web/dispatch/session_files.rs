@@ -2,11 +2,11 @@ use super::*;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionFileArgs {
-    engine: String,
-    session_id: String,
-    workspace_path: Option<String>,
-    remote_path: Option<String>,
+pub(super) struct SessionFileArgs {
+    pub(super) engine: String,
+    pub(super) session_id: String,
+    pub(super) workspace_path: Option<String>,
+    pub(super) remote_path: Option<String>,
 }
 
 #[derive(Deserialize)]

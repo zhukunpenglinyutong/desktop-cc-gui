@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTabDragReorder } from "./use-tab-drag-reorder";
+import { useFilesStore } from "@/features/files/store";
 import type { SessionTabItem } from "./SessionTab";
 
 vi.mock("react-i18next", async (importOriginal) => {
@@ -41,14 +42,16 @@ afterEach(async () => {
 function Harness({
   onReorder,
   onDragOut,
+  first = TAB_A,
 }: {
+  first?: SessionTabItem;
   onReorder?: (a: string, b: string, before: boolean) => void;
   onDragOut?: (tab: SessionTabItem, event: PointerEvent) => boolean;
 }) {
   const { handleTabPointerDown } = useTabDragReorder(onReorder, onDragOut);
   return (
     <div data-tab-strip="" style={{ height: 40 }}>
-      {[TAB_A, TAB_B].map((tab) => (
+      {[first, TAB_B].map((tab) => (
         <div
           key={tab.key}
           data-tab-key={tab.key}
@@ -86,6 +89,36 @@ function down(tab: HTMLElement, x = 50, y = 16) {
 }
 
 describe("useTabDragReorder", () => {
+  it("cancels a file drop on Escape and routes the next drop to the editor beside chat", async () => {
+    const activate = vi.spyOn(useFilesStore.getState(), "activateFile").mockImplementation(() => {});
+    const onReorder = vi.fn();
+    const onDragOut = vi.fn();
+    try {
+      const [tab] = await render({
+        first: { key: "file:/repo/a.ts", label: "a.ts", streaming: false }, onReorder, onDragOut,
+      });
+      node.dataset.fileSplitArea = "";
+      node.getBoundingClientRect = () => new DOMRect(0, 40, 800, 600);
+      document.elementFromPoint = () => node;
+      await down(tab);
+      await act(async () => pointer("pointermove", 10, 140));
+      expect(node.dataset.fileDrop).toBe("left");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      expect(node.dataset.fileDrop).toBeUndefined();
+      await act(async () => pointer("pointerup", 10, 140));
+      expect(activate).not.toHaveBeenCalled();
+      await down(tab);
+      await act(async () => pointer("pointermove", 790, 160));
+      await act(async () => pointer("pointerup", 790, 160));
+      expect(activate).toHaveBeenCalledWith("/repo/a.ts", "right");
+      expect(node.dataset.fileDrop).toBeUndefined();
+      expect(onDragOut).not.toHaveBeenCalled();
+      expect(onReorder).not.toHaveBeenCalled();
+    } finally {
+      activate.mockRestore();
+    }
+  });
+
   it("reorders on a horizontal drag inside the strip", async () => {
     const onReorder = vi.fn();
     const [tabA, tabB] = await render({ onReorder });

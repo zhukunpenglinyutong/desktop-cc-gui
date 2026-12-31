@@ -1,3 +1,4 @@
+import { resolveSessionProvider } from "../store/stream";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
@@ -5,6 +6,7 @@ import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-ch
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
+import { composerSourceChanged } from "../store/session-utils";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
@@ -51,13 +53,32 @@ function useSubmit(
   return useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      const state = useChatStore.getState();
+      const recovered = state.bySession[sessionKey]?.recoveredInput;
+      if (recovered?.source && (recovered.source.engine !== active.engine ||
+          recovered.source.workspacePath !== active.workspacePath)) {
+        useChatStore.setState({ actionError: t("chat.sessionUnsentSourceChanged") });
+        return;
+      }
+      const provider = resolveSessionProvider(active, state.bySession[sessionKey], state.providers[active.engine]) ?? null;
+      if (recovered?.source && recovered.source.provider !== undefined && recovered.source.provider !== provider) {
+        setSessionError(sessionKey, t("chat.retryOriginalProvider"));
+        return;
+      }
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
       const appCommand =
-        images.length === 0
+        !recovered && images.length === 0
           ? parseAppCommand(value, active.workspacePath)
           : null;
+      if (recovered?.computerUse) {
+        const refusal = computerUseRefusalKey(engines, active.engine);
+        if (refusal) {
+          setSessionError(sessionKey, t(refusal));
+          return;
+        }
+      }
       if (appCommand?.command === "cua") {
         // A web-access client cannot drive this machine at all; say so even
         // for the bare form instead of opening a settings page it can't use.
@@ -86,6 +107,10 @@ function useSubmit(
         startNewChat(active.workspacePath, undefined, commitDraft);
         return;
       }
+      if (appCommand?.command !== "mcp" && composerSourceChanged(useChatStore.getState(), active)) {
+        useChatStore.setState({ actionError: t("chat.sessionUnsentSourceChanged") });
+        return;
+      }
       commitDraft();
       // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
@@ -96,9 +121,9 @@ function useSubmit(
         useMcpPanel.getState().openPanel();
         return;
       }
-      const computerUse = appCommand?.command === "cua";
-      const prompt = computerUse ? appCommand.arg : value;
-      const options = computerUse ? { computerUse: true } : undefined;
+      const computerUse = recovered ? recovered.computerUse === true : appCommand?.command === "cua";
+      const prompt = appCommand?.command === "cua" ? appCommand.arg : value;
+      const options = recovered ? { computerUse, retryInput: true } : computerUse ? { computerUse: true } : undefined;
       const resume = prepareFollow?.();
       if (streaming) {
         // Queue acceptance is synchronous. Automatic drain is not a second
@@ -116,14 +141,15 @@ function useSubmit(
 }
 
 function usePendingMention(
-  { sessionKey, composerInputRef }: ComposerActionOptions,
+  { sessionKey, composerInputRef, active }: ComposerActionOptions,
   clearPendingMention: ComposerActions["clearPendingMention"],
 ) {
   const pendingMention = useChatStore((s) => s.pendingMention);
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是
   // 全局 active 所在的格子）能消费它，否则每个格子的输入框都会插一份。
   const activeSessionKey = useChatStore((s) =>
-    s.active ? toSessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath) : "",
+    s.active && s.active.workspacePath === active?.workspacePath
+      ? toSessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath) : s.active ? null : "",
   );
 
   // File-tree "+" asks the composer to insert an @path mention at the caret.
@@ -145,13 +171,14 @@ function usePendingMention(
 }
 
 function useIncomingFiles({
+  active,
   sessionKey,
   composerInputRef,
   importImageFiles,
   supportsImages,
 }: ComposerActionOptions) {
   const { t } = useTranslation();
-  const target = useAttachmentKey(sessionKey);
+  const target = useAttachmentKey(sessionKey, active?.workspacePath);
   const displayed = useRef<string | null>(sessionKey);
   useLayoutEffect(() => {
     displayed.current = sessionKey;
@@ -212,8 +239,11 @@ export function useComposerActions(options: ComposerActionOptions) {
   const { routeIncomingPaths, handleAddAttachments } = useIncomingFiles(options);
 
   const handleDraftChange = useCallback(
-    (v: string) => setDraft(sessionKey, v),
-    [sessionKey, setDraft],
+    (v: string) => {
+      const source = useChatStore.getState().bySession[sessionKey]?.recoveredInput?.source;
+      if (!source || source.workspacePath === active?.workspacePath) setDraft(sessionKey, v);
+    },
+    [active?.workspacePath, sessionKey, setDraft],
   );
 
   const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
