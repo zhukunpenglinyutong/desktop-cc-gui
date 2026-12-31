@@ -196,15 +196,13 @@ async fn immediate_resend_waits_for_previous_stop_and_claims_the_session() {
 }
 
 #[test]
-fn v2_prompt_payload_wraps_input_under_prompt() {
+fn v2_prompt_payload_keeps_text_and_files_at_top_level() {
     use super::super::submission::v2_prompt_payload;
-    // opencode 2.x validates the body against
-    // `Struct({ prompt: PromptInput, ... })`; a top-level `text` is
-    // rejected with 400 `Missing key at ["prompt"]`.
+
     let text_only = v2_prompt_payload("测试提问", Vec::new());
-    assert_eq!(text_only, json!({ "prompt": { "text": "测试提问" } }));
-    assert!(text_only.get("text").is_none());
-    assert!(text_only["prompt"].get("files").is_none());
+    assert_eq!(text_only, json!({ "text": "测试提问" }));
+    assert!(text_only.get("prompt").is_none());
+    assert!(text_only.get("files").is_none());
 
     let with_file = v2_prompt_payload(
         "看图",
@@ -213,10 +211,85 @@ fn v2_prompt_payload_wraps_input_under_prompt() {
             "source": { "type": "inline" },
         })],
     );
-    assert_eq!(with_file["prompt"]["text"], "看图");
     assert_eq!(
-        with_file["prompt"]["files"][0]["uri"],
-        "data:image/png;base64,AA=="
+        with_file,
+        json!({
+            "text": "看图",
+            "files": [{
+                "uri": "data:image/png;base64,AA==",
+                "source": { "type": "inline" },
+            }],
+        })
     );
-    assert!(with_file.get("files").is_none());
+}
+
+/// Capture the real HTTP bodies sent by `submission::prompt` over both surfaces:
+/// V1 (`prompt_async`, which 1.18.32 resolves to via `probe`) and formal V2
+/// (`/api/session/:id/prompt`, used by 2.2.5 / 2.4.0).
+#[tokio::test]
+async fn prompt_http_bodies_match_v1_and_formal_v2_contracts() {
+    const DATA_URL: &str = "data:image/png;base64,AA==";
+
+    for api in [ApiFlavor::V1, ApiFlavor::V2] {
+        for with_image in [false, true] {
+            let (listener, port) = bind_mock().await;
+            let (core, mut req, _emitter) = fixture("http-body");
+            req.prompt = "测试提问".to_string();
+            if with_image {
+                req.images = vec![DATA_URL.to_string()];
+            }
+            let killed = core.registry.get("http-body").unwrap().killed;
+            let server = ServerHandle::from_json(&json!({
+                "origin": format!("http://127.0.0.1:{port}"),
+                "api": api.as_str(),
+            }))
+            .unwrap();
+
+            let task = tokio::spawn(async move {
+                let mut state = TurnState::new(None);
+                super::super::submission::prompt(
+                    &core, &mut state, &server, "/tmp", "ses_http", &req, &killed,
+                )
+                .await
+            });
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (line, raw_body) = request(&mut socket).await;
+            let body: Value = serde_json::from_slice(&raw_body).unwrap();
+            match api {
+                ApiFlavor::V1 => {
+                    assert!(
+                        line.starts_with("POST /session/ses_http/prompt_async?"),
+                        "{line}"
+                    );
+                    assert!(line.contains("directory="), "{line}");
+                    let mut parts = vec![json!({ "type": "text", "text": "测试提问" })];
+                    if with_image {
+                        parts.push(json!({
+                            "type": "file",
+                            "mime": "image/png",
+                            "url": DATA_URL,
+                        }));
+                    }
+                    assert_eq!(body, json!({ "parts": parts }));
+                    respond_json(&mut socket, "true").await;
+                }
+                ApiFlavor::V2 => {
+                    assert_eq!(line, "POST /api/session/ses_http/prompt HTTP/1.1");
+                    let mut expected = json!({ "text": "测试提问" });
+                    if with_image {
+                        expected["files"] = json!([{
+                            "uri": DATA_URL,
+                            "source": { "type": "inline" },
+                        }]);
+                    }
+                    assert_eq!(body, expected);
+                    assert!(body.get("prompt").is_none());
+                    assert!(body.get("resume").is_none());
+                    respond_json(&mut socket, "{}").await;
+                }
+            }
+            assert_eq!(task.await.unwrap(), Ok(true));
+        }
+    }
 }
