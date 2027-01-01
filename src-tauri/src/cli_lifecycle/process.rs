@@ -86,7 +86,7 @@ async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(command);
     #[cfg(windows)]
     crate::engine::hide_console(command);
     let mut child = command.spawn()?;

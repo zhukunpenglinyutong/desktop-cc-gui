@@ -186,7 +186,7 @@ impl Drop for ProcessRegistry {
     }
 }
 
-/// SIGKILL the child's whole process group (spawn used `process_group(0)`,
+/// SIGKILL the child's whole process group (spawn used `detach_from_terminal`,
 /// so pgid == pid). Grandchildren holding the stdout pipe die too, which is
 /// what lets the reader task observe EOF and drain the registry.
 #[cfg(unix)]

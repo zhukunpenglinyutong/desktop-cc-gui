@@ -44,7 +44,7 @@ impl OmpDaemonClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
-        command.process_group(0);
+        crate::engine::detach_from_terminal(&mut command);
         #[cfg(windows)]
         crate::engine::hide_console(&mut command);
 

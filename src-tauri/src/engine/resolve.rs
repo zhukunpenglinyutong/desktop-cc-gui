@@ -116,7 +116,7 @@ fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
     command.stderr(std::process::Stdio::null());
     command.kill_on_drop(true);
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(&mut command);
     #[cfg(windows)]
     super::hide_console(&mut command);
 

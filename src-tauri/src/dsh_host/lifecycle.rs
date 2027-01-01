@@ -155,7 +155,7 @@ async fn start_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(&mut command);
     #[cfg(windows)]
     crate::engine::hide_console(&mut command);
     let child = command.spawn().map_err(|e| {

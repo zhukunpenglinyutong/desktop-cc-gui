@@ -312,7 +312,7 @@ pub(crate) fn spawn_piped_acp(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(command);
     #[cfg(windows)]
     super::hide_console(command);
     let mut child = command

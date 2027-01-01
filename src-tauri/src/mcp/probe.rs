@@ -250,7 +250,7 @@ async fn probe_stdio_within(target: &ProbeTarget, timeout: Duration) -> McpProbe
     }
     // 自己的进程组：npx / uvx 还会再拉子进程，收尾时要整组杀掉。
     #[cfg(unix)]
-    cmd.process_group(0);
+    crate::engine::detach_from_terminal(&mut cmd);
     // Windows：GUI 进程 spawn 控制台子进程会弹一个可见控制台窗口（uv.exe /
     // node.exe / cmd.exe 都是控制台程序）。stdio 已重定向，窗口纯属噪音——
     // 页面「打开即检测」会同时拉起所有 stdio 服务，不压制就满屏窗口。

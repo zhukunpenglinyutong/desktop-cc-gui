@@ -22,6 +22,8 @@ mod codex_approval;
 mod codex_provider_env;
 mod codex_read_only;
 pub(crate) mod codex_usage;
+#[cfg(unix)]
+mod detach;
 pub mod dsh;
 mod dsh_images;
 mod dsh_session;
@@ -67,6 +69,8 @@ pub(crate) use events::{
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
 pub use plan_review::{PlanApproval, PlanReview, PlanReviewKind};
+#[cfg(unix)]
+pub(crate) use detach::detach_from_terminal;
 // Live child-process registry (registry.rs).
 pub(crate) use registry::{kill_process_group, next_virtual_pid};
 pub use registry::{ChildEntry, ProcessRegistry};

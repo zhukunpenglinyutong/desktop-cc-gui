@@ -275,9 +275,9 @@ async fn child_exit_settles_run_despite_pipe_holding_grandchild() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    // Match production: own process group, so the settle path's group
-    // sweep also reaps the pipe-holding grandchild.
-    command.process_group(0);
+    // Match production: own session and process group, so the settle path's
+    // group sweep also reaps the pipe-holding grandchild.
+    crate::engine::detach_from_terminal(&mut command);
     let mut child = command.spawn().unwrap();
     let pid = child.id().unwrap();
     let stdout = child.stdout.take().unwrap();

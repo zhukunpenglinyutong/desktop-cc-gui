@@ -101,7 +101,7 @@ async fn configure_command(
     // Own process group so interrupt can kill the whole tree (grandchildren
     // inherit the stdout pipe and would otherwise block EOF forever).
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(command);
     #[cfg(windows)]
     hide_console(command);
     // Shebang shims (`#!/usr/bin/env node`) need the CLI search dirs in
