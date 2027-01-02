@@ -415,6 +415,26 @@ pub fn agy_prompt_with_images(prompt: &str, images: &[String], workspace: &Path)
     out
 }
 
+/// Companion text for Antigravity ACP turns that already send native ACP
+/// `image` content blocks: keeps only the lightweight `AGY_IMAGE_MARKER` +
+/// `<image path="...">` tags (no `read_file` instruction) so history reload
+/// and export (`history/agy.rs`) still recover both mixed and image-only turns.
+pub fn agy_acp_text_with_image_refs(prompt: &str, images: &[String], workspace: &Path) -> String {
+    let paths: Vec<PathBuf> = images
+        .iter()
+        .filter_map(|raw| absolutize_image_path(raw, workspace))
+        .collect();
+    if paths.is_empty() {
+        return prompt.to_string();
+    }
+    let mut out = prompt.trim_end().to_string();
+    out.push_str(AGY_IMAGE_MARKER);
+    for path in &paths {
+        out.push_str(&format!("<image path=\"{}\"></image>\n", path.display()));
+    }
+    out
+}
+
 /// Grok ACP content blocks for `--prompt-file`; None when no images.
 pub fn grok_prompt_json(
     prompt: &str,

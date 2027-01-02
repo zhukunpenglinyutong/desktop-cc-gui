@@ -79,7 +79,7 @@ pub(super) fn send_host_stream(
             ("omp", Some(spec)) => {
                 omp_daemon::run_daemon_turn(core, launch.req, spec, daemon, killed, pid).await
             }
-            ("grok" | "kimi" | "minimax" | "omp", _) => {
+            ("agy" | "grok" | "kimi" | "minimax" | "omp", _) => {
                 acp_turn::run_acp_turn(
                     core,
                     launch.req,

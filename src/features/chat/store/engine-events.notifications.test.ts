@@ -751,4 +751,21 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyInterrupted).toHaveBeenCalledWith(KEY, "turn/start timed out");
     expect(notifications.notifyTurnError).not.toHaveBeenCalled();
   });
+
+  it.each([
+    "CCGUI_AGY_STOP_REFUSAL",
+    "CCGUI_AGY_STOP_MAX_TOKENS",
+    "CCGUI_AGY_STOP_MAX_TURN_REQUESTS",
+    "CCGUI_AGY_STOP_CANCELLED",
+  ])("pauses queued messages and keeps partial output on %s", (code) => {
+    const { state, deps } = createDeps(false);
+    handleEngineEvents(
+      [{ runId: "r-1", sessionId: "s-1", engine: "agy", seq: 3, kind: "error", data: code }],
+      deps,
+    );
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+    expect(state.bySession[KEY].error).toBeTruthy();
+    expect(state.bySession[KEY].error).not.toBe(code);
+    expect(state.bySession[KEY].messages.some((m) => m.text === "hello world")).toBe(true);
+  });
 });

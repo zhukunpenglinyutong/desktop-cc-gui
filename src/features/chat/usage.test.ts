@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import { mergeUsage, occupancyUsageOf, parseUsage, reportedContextWindow } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
@@ -154,6 +154,99 @@ describe("usageBreakdown", () => {
     // 分段相加必须等于 total (10000 + 2000 = 12000)
     const sumSegments = breakdown?.parts.reduce((sum, p) => sum + p.tokens, 0);
     expect(sumSegments).toBe(12000);
+  });
+
+  it("keeps ring and breakdown aligned for agy stream-json cache_read_tokens vs exclusive cache engines", () => {
+    // Official Google Antigravity stream-json example: input (10418) + output (589) = total (11007),
+    // so cache_read_tokens (8113) is included inside input_tokens and must not be double-counted.
+    const agyStream = {
+      input_tokens: 10_418,
+      output_tokens: 589,
+      cache_read_tokens: 8_113,
+      total_tokens: 11_007,
+    };
+    const parsed = parseUsage(agyStream);
+    expect(parsed).toMatchObject({
+      input: 2_305,
+      output: 589,
+      cacheRead: 8_113,
+      cacheWrite: 0,
+      total: 11_007,
+    });
+    const breakdown = usageBreakdown(agyStream, 200_000);
+    expect(breakdown?.pct).toBe(6);
+    const segmentSum = breakdown?.parts.reduce((sum, p) => sum + p.tokens, 0);
+    expect(segmentSum).toBe(11_007);
+    expect(Math.round((segmentSum! / 200_000) * 100)).toBe(6);
+
+    // Exclusive-cache engines (e.g. Claude `cache_read_input_tokens`) keep input untouched.
+    const claudeExclusive = {
+      input_tokens: 2_305,
+      output_tokens: 589,
+      cache_read_input_tokens: 8_113,
+    };
+    const claudeParsed = parseUsage(claudeExclusive);
+    expect(claudeParsed).toMatchObject({
+      input: 2_305,
+      output: 589,
+      cacheRead: 8_113,
+      total: 11_007,
+    });
+
+    const acpFinal = {
+      inputTokens: 40000,
+      outputTokens: 500,
+      cacheRead: 1000,
+      totalTokens: 41500,
+      model_context_window: 1_048_576,
+      context_usage: {
+        input_tokens: 18370,
+        total_tokens: 18370,
+        model_context_window: 1_048_576,
+      },
+    };
+    const occ = occupancyUsageOf(acpFinal);
+    expect(reportedContextWindow(occ)).toBe(1_048_576);
+    expect(usageBreakdown(occ, 1_048_576)).toEqual({
+      pct: 2,
+      parts: [{ kind: "input", tokens: 18370 }],
+    });
+  });
+
+  it("distinguishes window-only metadata from an explicit used=0 reset in mergeUsage", () => {
+    const prev = { input_tokens: 44_000, total_tokens: 44_000, model_context_window: 200_000 };
+    // Window-only report refines denominator while keeping existing 44,000 occupancy.
+    const refined = mergeUsage({ model_context_window: 1_048_576 }, prev);
+    expect(refined).toMatchObject({
+      input_tokens: 44_000,
+      total_tokens: 44_000,
+      model_context_window: 1_048_576,
+    });
+
+    // Explicit zero-token report resets occupancy from 22% down to 0%.
+    const reset = mergeUsage(
+      { input_tokens: 0, total_tokens: 0, model_context_window: 1_048_576 },
+      prev,
+    );
+    expect(reset).toEqual({
+      input_tokens: 0,
+      total_tokens: 0,
+      model_context_window: 1_048_576,
+    });
+    expect(usageBreakdown(reset, 1_048_576)).toEqual({
+      pct: 0,
+      parts: [{ kind: "total", tokens: 0 }],
+    });
+  });
+
+  /** 验证零用量但带真实窗口的 usage_update 返回 0% */
+  it("reports 0% for a zero-token usage_update with a real window", () => {
+    const usage = { input_tokens: 0, total_tokens: 0, model_context_window: 1_048_576 };
+    expect(reportedContextWindow(usage)).toBe(1_048_576);
+    expect(usageBreakdown(usage, 1_048_576)).toEqual({
+      pct: 0,
+      parts: [{ kind: "total", tokens: 0 }],
+    });
   });
 
   /** 验证畸形 payload 的负 token 不会得到负百分比 */

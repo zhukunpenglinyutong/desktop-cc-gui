@@ -95,6 +95,7 @@ describe("QuestionCard free-form Other", () => {
   answerSubmission();
   questionNavigation();
   multiSelectNavigation();
+  acpPermissionDuplicateLabels();
 });
 
 function approvalDecisions() {
@@ -648,5 +649,94 @@ function multiSelectNavigation() {
       Q1: ["A"],
       Q2: "B",
     });
+  });
+}
+
+function acpPermissionDuplicateLabels() {
+  it("selects duplicate-label ACP permission options by stable id, hides free-form input, and notifies as permission", async () => {
+    const permNotify = vi.spyOn(notifications, "notifyPermissionRequest").mockResolvedValue();
+    const qNotify = vi.spyOn(notifications, "notifyQuestion").mockResolvedValue();
+
+    const makeEvent = (requestId: string, swapped = false) => ({
+      ...questionEvent(),
+      engine: "agy",
+      data: {
+        requestId,
+        input: {
+          minimaxAcp: {
+            rpcId: 7,
+            brand: "Antigravity",
+            optionIds: swapped ? ["allow_always", "allow_once"] : ["allow_once", "allow_always"],
+            kinds: { allow_once: "allow_once", allow_always: "allow_always" },
+          },
+          questions: [
+            {
+              question: "",
+              header: "Antigravity",
+              multiSelect: false,
+              allowOther: false,
+              options: swapped
+                ? [
+                    { value: "allow_always", label: "Allow" },
+                    { value: "allow_once", label: "Allow" },
+                  ]
+                : [
+                    { value: "allow_once", label: "Allow" },
+                    { value: "allow_always", label: "Allow" },
+                  ],
+            },
+          ],
+        },
+      },
+    });
+
+    handleEngineEvents([makeEvent("perm-1", false)], deps());
+    expect(permNotify).toHaveBeenCalledExactlyOnceWith(
+      KEY,
+      "",
+      i18n.t("chat.acpPermissionFallbackTitle", { brand: "Antigravity" }),
+    );
+    expect(qNotify).not.toHaveBeenCalled();
+
+    const msg = cardRows().at(-1)!;
+    expect(msg.question?.kind).toBe("permission");
+    act(() => root.render(<QuestionCard message={msg} />));
+    // Free-form input must be disabled for permission cards.
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.textContent).toContain(i18n.t("chat.ompPermissionAllowOnce"));
+    expect(container.textContent).toContain(i18n.t("chat.ompPermissionAllowAlways"));
+
+    // Clicking the first "Allow" checks ONLY the first row and submits its stable optionId.
+    const radios = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(radios).toHaveLength(2);
+    await act(async () => radios[0].click());
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[1].getAttribute("aria-checked")).toBe("false");
+    await act(async () => buttonByText(i18n.t("chat.questionSubmit"))!.click());
+    const fallbackQ = i18n.t("chat.acpPermissionFallbackTitle", { brand: "Antigravity" });
+    expect(vi.mocked(ipc.answerQuestion)).toHaveBeenLastCalledWith("run-1", "perm-1", {
+      [fallbackQ]: "allow_once",
+    });
+
+    // Swapped order: clicking the first row now submits "allow_always".
+    handleEngineEvents([makeEvent("perm-2", true)], deps());
+    const swappedMsg = cardRows().at(-1)!;
+    act(() => root.render(<QuestionCard message={swappedMsg} />));
+    const swappedRadios = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    await act(async () => swappedRadios[0].click());
+    await act(async () => buttonByText(i18n.t("chat.questionSubmit"))!.click());
+    expect(vi.mocked(ipc.answerQuestion)).toHaveBeenLastCalledWith("run-1", "perm-2", {
+      [fallbackQ]: "allow_always",
+    });
+
+    // Clicking Ignore on a pending permission card cancels with null.
+    handleEngineEvents([makeEvent("perm-3", false)], deps());
+    const cancelMsg = cardRows().at(-1)!;
+    act(() => root.render(<QuestionCard message={cancelMsg} />));
+    await act(async () => buttonByText(i18n.t("chat.questionSkip"))!.click());
+    expect(vi.mocked(ipc.answerQuestion)).toHaveBeenLastCalledWith("run-1", "perm-3", null);
+
+    permNotify.mockRestore();
+    qNotify.mockRestore();
   });
 }

@@ -101,4 +101,14 @@ describe("context window memory", () => {
       resolveContextMax({ usage: undefined, engine: "pi", model: "x" }),
     ).toBe(ASSUMED_CONTEXT_WINDOW);
   });
+
+  it("uses a zero-token usage_update window instead of the 200k guess", () => {
+    expect(
+      resolveContextMax({
+        usage: { input_tokens: 0, total_tokens: 0, model_context_window: 1_048_576 },
+        engine: "agy",
+        model: "gemini-4-neon-high",
+      }),
+    ).toBe(1_048_576);
+  });
 });

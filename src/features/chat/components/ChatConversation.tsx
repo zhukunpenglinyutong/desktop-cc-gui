@@ -24,7 +24,7 @@ import { useEngineModels } from "./use-engine-models";
 import { useTabModelDisplay } from "./use-tab-model-display";
 import type { EngineInfo, Workspace } from "@/lib/ipc";
 import { EmptyState } from "@/components/base/empty-state";
-import { parseUsage } from "../usage";
+import { reportedContextWindow } from "../usage";
 import { rememberContextWindow, resolveContextMax } from "../context-window-memory";
 import { useWorkspaceUIHooks, workspaceAllowedEngines } from "../workspace-ui-bridge";
 import { ConversationModePane, ConversationModePicker } from "@/features/plugins/conversation/ConversationModeHost";
@@ -376,7 +376,7 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
       (m) => m.id === contextModel,
     )?.contextWindow,
   });
-  const observedWindow = parseUsage(sessionUsage)?.contextWindow;
+  const observedWindow = reportedContextWindow(sessionUsage);
   useEffect(() => {
     if (observedWindow) {
       rememberContextWindow(activeEngine, contextModel, observedWindow);

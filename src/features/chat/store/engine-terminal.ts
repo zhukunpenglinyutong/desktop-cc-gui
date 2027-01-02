@@ -320,9 +320,17 @@ export function onError(
   // A provider mismatch blocks the entire thread. Keep queued input here
   // until the user restores the old channel or chooses what to send next.
   if (!providerError && !prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
-      rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key);
+      !pausesQueueOnError(rawError)) deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
+}
+
+function pausesQueueOnError(rawError: string): boolean {
+  return (
+    rawError === "CCGUI_OPENCODE_SESSION_BUSY" ||
+    rawError === "CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED" ||
+    rawError.startsWith("CCGUI_AGY_STOP_")
+  );
 }
 
 function localizedEngineError(message: string): string {
@@ -350,6 +358,31 @@ function localizedEngineError(message: string): string {
   }
   if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") {
     return i18n.t("chat.qoderModelIdUnsupported");
+  }
+  if (message === "CCGUI_AGY_ACP_UNSUPPORTED") {
+    return i18n.t("chat.agyAcpUnsupported");
+  }
+  if (message === "CCGUI_AGY_RESUME_UNSUPPORTED") {
+    return i18n.t("chat.agyResumeUnsupported");
+  }
+  if (message === "CCGUI_AGY_STOP_REFUSAL") {
+    return i18n.t("chat.agyStopRefusal");
+  }
+  if (message === "CCGUI_AGY_STOP_MAX_TOKENS") {
+    return i18n.t("chat.agyStopMaxTokens");
+  }
+  if (message === "CCGUI_AGY_STOP_MAX_TURN_REQUESTS") {
+    return i18n.t("chat.agyStopMaxTurnRequests");
+  }
+  if (message === "CCGUI_AGY_STOP_CANCELLED") {
+    return i18n.t("chat.agyStopCancelled");
+  }
+  if (message === "CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED") {
+    return i18n.t("chat.agyHeadlessPermissionCancelled");
+  }
+  const agyOther = "CCGUI_AGY_STOP_OTHER:";
+  if (message.startsWith(agyOther)) {
+    return i18n.t("chat.agyStopOther", { reason: message.slice(agyOther.length).trim() });
   }
   return message;
 }

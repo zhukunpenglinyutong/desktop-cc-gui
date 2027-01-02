@@ -256,6 +256,26 @@ function QuestionPager({
   );
 }
 
+function optionValueOf(opt: QuestionSpec["options"][number]): string {
+  return opt.value ?? opt.label;
+}
+
+function formatAnsweredValue(question: QuestionSpec, raw: string | string[]): string {
+  const labelCounts = new Map<string, number>();
+  for (const opt of question.options ?? []) {
+    labelCounts.set(opt.label, (labelCounts.get(opt.label) ?? 0) + 1);
+  }
+  const resolveOne = (val: string): string => {
+    const matched = (question.options ?? []).find((opt) => optionValueOf(opt) === val);
+    if (!matched) return val;
+    if ((labelCounts.get(matched.label) ?? 0) > 1 && matched.description) {
+      return `${matched.label} (${matched.description})`;
+    }
+    return matched.label;
+  };
+  return Array.isArray(raw) ? raw.map(resolveOne).join(", ") : resolveOne(raw);
+}
+
 function QuestionOptions({
   question,
   rootRef,
@@ -269,27 +289,28 @@ function QuestionOptions({
   rootRef: RefObject<HTMLDivElement>;
   pickedValue: string | string[] | undefined;
   typed: string;
-  onPick: (label: string) => void;
+  onPick: (value: string) => void;
   onTypedChange: (value: string) => void;
   /** Enter on the free-form input: submit when answered, else walk on. */
   onEnter: () => void;
 }) {
   const { t } = useTranslation();
   const multi = Boolean(question.multiSelect);
-  const selectedLabels = Array.isArray(pickedValue) ? new Set(pickedValue) : null;
+  const selectedValues = Array.isArray(pickedValue) ? new Set(pickedValue) : null;
   return (
     <div className="flex flex-col gap-1">
-      {question.options.map((opt) => {
-        const selected = selectedLabels
-          ? selectedLabels.has(opt.label)
-          : pickedValue === opt.label;
+      {question.options.map((opt, idx) => {
+        const optValue = optionValueOf(opt);
+        const selected = selectedValues
+          ? selectedValues.has(optValue)
+          : pickedValue === optValue;
         return (
           <QuestionOptionRow
-            key={opt.label}
+            key={opt.value ? `v:${opt.value}` : `l:${opt.label}:${idx}`}
             option={opt}
             selected={selected}
             multi={multi}
-            onPick={() => onPick(opt.label)}
+            onPick={() => onPick(optValue)}
             onFocusRow={(delta) => focusRow(rootRef.current, delta)}
           />
         );
@@ -539,7 +560,7 @@ export function QuestionRecord({ message }: { message: Message }) {
             const value = question.answers && Object.hasOwn(question.answers, field)
               ? question.answers[field] : undefined;
             if (value === undefined && q.required === false) return null;
-            const shown = Array.isArray(value) ? value.join(", ") : value ?? "";
+            const shown = value !== undefined ? formatAnsweredValue(q, value) : "";
             return (
               <div key={qi} className="break-words">
                 {q.question} → {shown || t("chat.questionAnswered")}

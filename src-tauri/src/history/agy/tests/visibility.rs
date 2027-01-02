@@ -409,3 +409,84 @@ fn review_export_agy_partial_log_keeps_short_first_question_in_chat() {
     let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
     assert_eq!(strict.messages[0].text, "    你好\n    第二行");
 }
+
+#[test]
+fn acp_mixed_and_image_only_turns_survive_reload_and_strict_export() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let _guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
+    let ws = scratch.path("ws");
+    let img1 = ws.join("one.png");
+    let img2 = ws.join("two.jpg");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(&img1, b"png").unwrap();
+    std::fs::write(&img2, b"jpg").unwrap();
+
+    let mixed = crate::engine::images::agy_acp_text_with_image_refs(
+        "请描述这两张图",
+        &[
+            img1.to_string_lossy().into_owned(),
+            "two.jpg".to_string(),
+        ],
+        &ws,
+    );
+    let image_only = crate::engine::images::agy_acp_text_with_image_refs(
+        "",
+        &[img1.to_string_lossy().into_owned()],
+        &ws,
+    );
+
+    let path = scratch.path("acp-images.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+        .unwrap();
+    for (index, (kind, field, text)) in [
+        (STEP_USER, 2, mixed.as_str()),
+        (
+            STEP_ASSISTANT,
+            1,
+            "第一轮收到图文消息并返回完整的中文回复内容。",
+        ),
+        (STEP_USER, 2, image_only.as_str()),
+        (
+            STEP_ASSISTANT,
+            1,
+            "第二轮收到纯图消息并返回完整的中文回复内容。",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let inner = encode_string_field(field, text);
+        let mut blob = Vec::new();
+        write_varint(&mut blob, (20 << 3) | 2);
+        write_varint(&mut blob, inner.len() as u64);
+        blob.extend(inner);
+        db.execute(
+            "INSERT INTO steps VALUES(?1, ?2, ?3)",
+            rusqlite::params![index as i64, kind, blob],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let expected_img1 = img1.to_string_lossy().into_owned();
+    let expected_img2 = img2.to_string_lossy().into_owned();
+
+    // Tolerant history reload
+    let parsed = parse_agy_session(&path, &HashSet::new());
+    assert_eq!(parsed.messages.len(), 4);
+    assert_eq!(parsed.messages[0].role, "user");
+    assert_eq!(parsed.messages[0].text, "请描述这两张图");
+    assert_eq!(parsed.messages[0].images, vec![expected_img1.clone(), expected_img2.clone()]);
+    assert_eq!(parsed.messages[2].role, "user");
+    assert_eq!(parsed.messages[2].text, "");
+    assert_eq!(parsed.messages[2].images, vec![expected_img1.clone()]);
+
+    // Strict export path
+    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
+    assert_eq!(strict.messages.len(), 4);
+    assert_eq!(strict.messages[0].text, "请描述这两张图");
+    assert_eq!(strict.messages[0].images, vec![expected_img1.clone(), expected_img2]);
+    assert_eq!(strict.messages[2].text, "");
+    assert_eq!(strict.messages[2].images, vec![expected_img1]);
+}

@@ -149,28 +149,44 @@ function sendAskTerminator(loop: AskLoop, key: string, deps: EngineEventDeps) {
     .catch((error) => patchSession(deps.set, key, { error: errorText(error) }));
 }
 
-const OMP_PERMISSION_KIND_I18N: Record<string, string> = {
+const ACP_PERMISSION_KIND_I18N: Record<string, string> = {
   allow_once: "chat.ompPermissionAllowOnce",
   allow_always: "chat.ompPermissionAllowAlways",
   reject_once: "chat.ompPermissionRejectOnce",
   reject_always: "chat.ompPermissionRejectAlways",
 };
 
-function localizeOmpPermissionQuestions(
+interface AcpPermissionMeta {
+  kinds?: Record<string, string>;
+  brand?: string;
+}
+
+function localizeAcpPermissionQuestions(
   questions: QuestionSpec[],
-  ompAcpPermission?: { kinds?: Record<string, string> },
+  ompAcpPermission?: AcpPermissionMeta,
+  minimaxAcp?: AcpPermissionMeta,
 ): QuestionSpec[] {
-  if (!ompAcpPermission) return questions;
-  const kinds = ompAcpPermission.kinds ?? {};
-  return questions.map((q) => ({
-    ...q,
-    question: q.question.trim() ? q.question : i18n.t("chat.ompPermissionFallbackTitle"),
-    options: (q.options ?? []).map((opt) => {
-      if (opt.description) return opt;
-      const key = OMP_PERMISSION_KIND_I18N[kinds[opt.label] ?? ""];
-      return key ? { ...opt, description: i18n.t(key) } : opt;
-    }),
-  }));
+  const meta = ompAcpPermission ?? minimaxAcp;
+  if (!meta) return questions;
+  const kinds = meta.kinds ?? {};
+  const isMiniMaxFamily = Boolean(minimaxAcp && !ompAcpPermission);
+  return questions.map((q) => {
+    const brand = meta.brand?.trim() || q.header?.trim() || "Agent";
+    const fallbackTitle = ompAcpPermission
+      ? i18n.t("chat.ompPermissionFallbackTitle")
+      : i18n.t("chat.acpPermissionFallbackTitle", { brand });
+    return {
+      ...q,
+      ...(isMiniMaxFamily ? { allowOther: false } : {}),
+      question: q.question.trim() ? q.question : fallbackTitle,
+      options: (q.options ?? []).map((opt) => {
+        if (opt.description) return opt;
+        const kindKey = kinds[opt.value ?? ""] ?? kinds[opt.label] ?? "";
+        const key = ACP_PERMISSION_KIND_I18N[kindKey];
+        return key ? { ...opt, description: i18n.t(key) } : opt;
+      }),
+    };
+  });
 }
 
 function onToolPermission(
@@ -219,7 +235,8 @@ interface QuestionData {
   input?: {
     questions?: QuestionSpec[];
     extui?: { method?: string };
-    ompAcpPermission?: { kinds?: Record<string, string> };
+    ompAcpPermission?: AcpPermissionMeta;
+    minimaxAcp?: AcpPermissionMeta;
   };
   permission?: NonNullable<Message["question"]>["permission"];
 }
@@ -241,7 +258,13 @@ export function onQuestion(
   const rawQuestions = data.input?.questions;
   if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return;
   const ompPermission = data.input?.ompAcpPermission;
-  const questions = localizeOmpPermissionQuestions(rawQuestions, ompPermission);
+  const minimaxPermission = data.input?.minimaxAcp;
+  const acpPermission = ompPermission ?? minimaxPermission;
+  const questions = localizeAcpPermissionQuestions(
+    rawQuestions,
+    ompPermission,
+    minimaxPermission,
+  );
   const method = data.input?.extui?.method;
   // The CLI's free-form editor, opened by a multi-select submit: the picked
   // labels travel as its text, so it must not surface as another card.
@@ -300,7 +323,7 @@ export function onQuestion(
         requestId,
         runId: event.runId,
         toolUseId: data.toolUseId ?? null,
-        ...(ompPermission && { kind: "permission" as const }),
+        ...(acpPermission && { kind: "permission" as const }),
         // The CLI's runtime rows (free-form Other, done) are not the
         // question's options: the card answers through the round.
         questions: rpc && questions.length === 1
@@ -313,7 +336,13 @@ export function onQuestion(
   if (rowSeq > 0 && rpc && multi) {
     openAskLoop(key, { base: frame.base, seq: rowSeq, requestId, runId: event.runId });
   }
-  if (rowSeq > 0) void notices.notifyQuestion(key, spec.question || "");
+  if (rowSeq > 0) {
+    if (minimaxPermission) {
+      void notices.notifyPermissionRequest(key, "", spec.question || "");
+    } else {
+      void notices.notifyQuestion(key, spec.question || "");
+    }
+  }
 }
 
 /** Fold unflushed chunks before applying a live card update. Returning null
