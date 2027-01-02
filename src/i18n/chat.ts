@@ -1139,6 +1139,7 @@ export function chatMessages(text: Localize) {
     alertWarning: text("警告", "Warning", "경고"),
     alertCaution: text("小心", "Caution", "주의"),
     cliPicker: text("选择 CLI", "Select CLI", "CLI 선택"),
+    previewEngineModels: text("查看 {{name}} 的模型", "Show models for {{name}}", "{{name}} 모델 보기"),
     engineHeader: text("{{name}} 引擎", "{{name}} Engine", "{{name}} 엔진"),
     modelPicker: text("模型", "Models", "모델"),
     modelSearchPlaceholder: text("搜索模型…", "Search models…", "모델 검색…"),
