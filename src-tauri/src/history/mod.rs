@@ -8,6 +8,7 @@ mod extract;
 #[cfg(test)]
 mod fixtures;
 pub(crate) mod images;
+mod opencode_db;
 pub mod reader;
 pub mod scanner;
 pub mod search;
@@ -125,6 +126,7 @@ pub fn stat_signature(path: &Path) -> Option<(i64, i64)> {
     // OpenCode ≥1.18 keeps every session in one SQLite file; the virtual
     // address below carries the session id, so stat the shared database.
     let target = split_opencode_db_path(path).map(|(db, _)| db);
+    let v2 = is_opencode_v2_address(path);
     let path = target.as_deref().unwrap_or(path);
     let meta = std::fs::metadata(path).ok()?;
     let mtime_ms = meta
@@ -133,6 +135,22 @@ pub fn stat_signature(path: &Path) -> Option<(i64, i64)> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_millis() as i64;
+    // 2.x 的后台服务可能长时间只写 WAL，主库的大小和时间都不变。
+    if v2 && target.is_some() {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        if let Ok(wal) = std::fs::metadata(wal) {
+            let modified = wal
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            return Some((
+                meta.len().saturating_add(wal.len()) as i64,
+                mtime_ms.max(modified.as_millis() as i64),
+            ));
+        }
+    }
     Some((meta.len() as i64, mtime_ms))
 }
 
@@ -141,6 +159,7 @@ pub fn stat_signature(path: &Path) -> Option<(i64, i64)> {
 /// on Windows and vanishingly rare elsewhere, so it cannot collide with a
 /// real on-disk path — the virtual address is never opened directly.
 const OPENCODE_DB_SEP: char = '\u{1f}';
+const OPENCODE_V2_SUFFIX: &str = "\u{1f}v2";
 
 /// Virtual history address for one SQLite-backed OpenCode session:
 /// `<…/opencode.db>\u{1f}<sessionId>`. Keeps the path-keyed scan/read/delete
@@ -152,11 +171,25 @@ pub(crate) fn opencode_db_session_path(db: &Path, session_id: &str) -> PathBuf {
     PathBuf::from(address)
 }
 
+fn is_opencode_v2_address(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|text| text.ends_with(OPENCODE_V2_SUFFIX))
+}
+
+/// Distinguish a migrated transcript from its cached 1.x projection.
+fn opencode_v2_db_session_path(db: &Path, session_id: &str) -> PathBuf {
+    let address = opencode_db_session_path(db, session_id);
+    PathBuf::from(format!("{}{OPENCODE_V2_SUFFIX}", address.to_string_lossy()))
+}
+
 /// Split a virtual address back into `(db_path, session_id)`. None for every
 /// real on-disk path (the OpenCode storage-tree layout included).
 pub(crate) fn split_opencode_db_path(path: &Path) -> Option<(PathBuf, String)> {
     let text = path.to_str()?;
-    let (db, session_id) = text.split_once(OPENCODE_DB_SEP)?;
+    let (db, session_address) = text.split_once(OPENCODE_DB_SEP)?;
+    let session_id = session_address
+        .strip_suffix(OPENCODE_V2_SUFFIX)
+        .unwrap_or(session_address);
     if db.is_empty() || session_id.is_empty() {
         return None;
     }

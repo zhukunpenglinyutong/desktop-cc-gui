@@ -35,6 +35,14 @@ struct LoadRemoteSessionPageArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DeleteSessionArgs {
+    engine: String,
+    session_id: String,
+    expected: Option<crate::history::reader::DeleteTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DeleteRemoteSessionArgs {
     workspace_path: String,
     engine: String,
@@ -98,8 +106,8 @@ routes! {
         let messages = load_export_messages(app, &raw).await?;
         export_payload(messages, &raw)
     },
-    delete_session(a: EngineSessionArgs) =>
-        ser(crate::history::reader::delete_session(app.state(), a.engine, a.session_id).await),
+    delete_session(a: DeleteSessionArgs) =>
+        ser(crate::history::reader::delete_session(app.state(), a.engine, a.session_id, a.expected).await),
     delete_remote_session(a: DeleteRemoteSessionArgs) =>
         ser(crate::history::reader::delete_remote_session(
             app.state(),

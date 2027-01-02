@@ -276,6 +276,13 @@ describe("compactContext and refreshSessionUsage", () => {
 
     await useChatStore.getState().deleteSession("omp", "local-1");
     expect(ipc.deleteSession).toHaveBeenCalledWith("omp", "local-1");
+    const opencode = { ...localMeta, engine: "opencode", filePath: "opencode.db\u001flocal-1" };
+    useChatStore.setState({ sessions: [opencode] });
+    await useChatStore.getState().deleteSession("opencode", "local-1", opencode);
+    expect(ipc.deleteSession).toHaveBeenCalledWith("opencode", "local-1", {
+      workspacePath: WS,
+      filePath: opencode.filePath,
+    });
     expect(useChatStore.getState().sessions).toEqual([]);
   });
 

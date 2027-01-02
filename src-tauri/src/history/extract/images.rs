@@ -80,7 +80,7 @@ const PI_BLOB_PREFIX: &str = "blob:sha256:";
 /// attachments above this same 8 MiB, so every image a send can carry still
 /// resolves; an oversized blob yields no image instead of megabytes of base64
 /// in the page payload and the parse cache.
-const MAX_BLOB_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_BLOB_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The CLI's blob file for one reference: `<agent dir>/blobs/<hex>`, with the
 /// extension-suffixed sibling some writers keep as a fallback. `None` when the

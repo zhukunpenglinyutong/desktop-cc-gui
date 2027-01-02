@@ -403,3 +403,110 @@ fn opencode_tree_export_fails_strictly_on_missing_meta_corrupt_json_overflow_and
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn opencode_v2_partial_migration_keeps_v1_readable() {
+    let (dir, db) = opencode_db_fixture();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_db');",
+    )
+    .unwrap();
+    let path = crate::history::opencode_db_session_path(&db, "ses_db");
+    let parsed = parse_session_file("opencode", &path, &Default::default()).unwrap();
+    assert_eq!(parsed.messages.last().unwrap().text, "done");
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opencode_v2_inline_corruption_and_limits_do_not_silently_truncate_exports() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let db = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(r#"CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_test');
+        CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+        INSERT INTO session_message VALUES
+           ('u','ses_test','user',1,1,'{"text":"问👋","files":[{"mime":"image/png","data":"YQ=="}]}'),
+           ('bad','ses_test','assistant',2,2,'{'),
+           ('a','ses_test','assistant',3,3,'{"content":[{"type":"reasoning","text":"分析"},{"type":"text","text":"结果"}]}');"#).unwrap();
+    let address = crate::history::opencode_v2_db_session_path(&db, "ses_test");
+    let export = || crate::history::extract::export_opencode_session(&address, &Default::default());
+    let parsed = parse_session_file("opencode", &address, &Default::default()).unwrap();
+    assert_eq!(parsed.messages.len(), 3);
+    assert_eq!(parsed.messages[0].images, ["data:image/png;base64,YQ=="]);
+    assert_eq!(parsed.messages[1].role, "thinking");
+    assert_eq!(parsed.messages[2].text, "结果");
+    assert!(export().is_err());
+    conn.execute("DELETE FROM session_message WHERE id='bad'", [])
+        .unwrap();
+    assert_eq!(export().unwrap().len(), 3);
+    let part = serde_json::json!({"type":"text","text":"a"});
+    for n in [512, 513] {
+        let data = serde_json::json!({"content":vec![part.clone(); n]});
+        conn.execute(
+            "UPDATE session_message SET data=?1 WHERE id='a'",
+            [data.to_string()],
+        )
+        .unwrap();
+        if n == 512 {
+            assert_eq!(export().unwrap().last().unwrap().text.len(), n);
+        } else {
+            assert_eq!(export().unwrap_err(), "export_opencode_limit");
+        }
+    }
+}
+
+#[test]
+fn opencode_v2_owned_images_mixed_parts_tool_errors_and_usage() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(r#"CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_x');
+        CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+        INSERT INTO session_message VALUES
+        ('u','ses_x','user',1,1,'{"text":"","files":[{"mime":"image/png","uri":"media:abc"}]}'),
+        ('a','ses_x','assistant',2,2,'{"content":[{"type":"text","text":"后半"}],"tokens":{"input":10,"output":5,"reasoning":2,"cache":{"read":100,"write":3}}}');
+        CREATE TABLE session_part(session_id TEXT,message_id TEXT,ordinal INTEGER,data TEXT);
+        INSERT INTO session_part VALUES
+        ('ses_x','a',0,'{"type":"tool","name":"edit","id":"t","state":{"type":"failed","error":{"message":"denied"}}}'),
+        ('ses_x','a',1,'{"type":"text","text":"前半"}');
+        CREATE TABLE blob(hash TEXT,mime TEXT,data BLOB);
+        CREATE TABLE blob_ref(session_id TEXT,message_id TEXT,hash TEXT);
+        INSERT INTO blob VALUES('abc','image/png',X'61');
+        INSERT INTO blob_ref VALUES('ses_x','u','abc');"#).unwrap();
+    let path = crate::history::opencode_v2_db_session_path(&file, "ses_x");
+    let export = || crate::history::extract::export_opencode_session(&path, &Default::default());
+    for rows in [
+        parse_session_file("opencode", &path, &Default::default())
+            .unwrap()
+            .messages,
+        export().unwrap(),
+    ] {
+        assert_eq!(rows[0].images, ["data:image/png;base64,YQ=="]);
+        assert_eq!(
+            rows[1].result,
+            Some(serde_json::json!({"text":"denied","isError":true}))
+        );
+        assert_eq!(rows[2].text, "前半后半");
+        assert_eq!(rows[2].usage.as_ref().unwrap()["total_tokens"], 120);
+    }
+    conn.execute("UPDATE blob_ref SET message_id='a'", [])
+        .unwrap();
+    assert!(export().is_err());
+    assert!(parse_session_file("opencode", &path, &Default::default())
+        .unwrap()
+        .messages
+        .iter()
+        .all(|m| m.images.is_empty()));
+    conn.execute_batch(
+        r#"UPDATE blob_ref SET message_id='u';
+        WITH RECURSIVE nums(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM nums WHERE n<511)
+        INSERT INTO session_part SELECT 'ses_x','a',n,'{"type":"text","text":"x"}' FROM nums;"#,
+    )
+    .unwrap();
+    assert_eq!(export().unwrap_err(), "export_opencode_limit");
+}

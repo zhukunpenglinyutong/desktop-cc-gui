@@ -56,4 +56,5 @@ fn db_fixture(scratch: &Scratch) -> PathBuf {
 
 mod backups;
 mod records;
+mod v2;
 mod versions;

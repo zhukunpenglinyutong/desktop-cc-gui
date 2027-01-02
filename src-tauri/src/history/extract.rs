@@ -37,6 +37,8 @@ use minimax::extract_minimax_line;
 use normalize::normalize_extracted_row;
 pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
 pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
+pub(super) use opencode::export_opencode_in_workspace;
+#[cfg(test)]
 pub(super) use opencode::export_opencode_session;
 use opencode::{parse_opencode_session, scan_opencode_summary};
 use pi::extract_pi_family_line;

@@ -4,6 +4,8 @@ use super::{
 };
 use std::path::PathBuf;
 
+mod v2;
+
 /// OpenCode stores one session as a JSON tree under `<data>/storage/`:
 /// `session/<projectId>/<sessionId>.json` (metadata: id, directory, title,
 /// time), `message/<sessionId>/<messageId>.json` (role, time, model), and
@@ -146,11 +148,18 @@ fn opencode_usage(part: &Value) -> Option<Value> {
 /// fail strictly (export) or are skipped gracefully (chat reader & sidebar scan).
 fn opencode_rows(
     session_path: &Path,
+    workspace: Option<&Path>,
     mode: OpenCodeReadMode,
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<LineRows, String> {
     let messages = match crate::history::split_opencode_db_path(session_path) {
-        Some((db, session_id)) => opencode_db_messages(&db, &session_id, mode)?,
+        Some((db, session_id)) => opencode_db_messages(
+            &db,
+            &session_id,
+            workspace,
+            mode,
+            crate::history::is_opencode_v2_address(session_path),
+        )?,
         None => opencode_tree_messages(session_path, mode)?,
     };
     let mut out = Vec::new();
@@ -307,21 +316,49 @@ fn opencode_tree_messages(
 fn opencode_db_messages(
     db: &Path,
     session_id: &str,
+    workspace: Option<&Path>,
     mode: OpenCodeReadMode,
+    require_v2: bool,
 ) -> Result<Vec<(Value, Vec<Value>)>, String> {
-    let conn = match rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) {
-        Ok(conn) => conn,
-        Err(err) if mode.strict => return Err(err.to_string()),
-        Err(_) => return Ok(Vec::new()),
-    };
+    let conn =
+        match rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            Ok(conn) => conn,
+            Err(err) if mode.strict => return Err(err.to_string()),
+            Err(_) => return Ok(Vec::new()),
+        };
     let transaction = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(err) if mode.strict => return Err(err.to_string()),
         Err(_) => return Ok(Vec::new()),
     };
+    use crate::history::opencode_db::{has_table, has_v2_session};
+    let v2 = has_v2_session(&transaction, session_id).map_err(|err| err.to_string())?
+        && has_table(&transaction, "session_message").map_err(|err| err.to_string())?;
+    if v2 != require_v2 {
+        return Err("export_source_mismatch".into());
+    }
+    // 早期 1.x 库仅有 message/part，工作区由调用方核对过的索引提供。
+    let check_directory = v2
+        || crate::history::opencode_db::column(&transaction, "session", "directory")
+            .map_err(|e| e.to_string())?;
+    if let Some(workspace) = workspace.filter(|_| check_directory) {
+        let sql = if v2 {
+            "SELECT directory FROM session_v2 WHERE id=?1"
+        } else {
+            "SELECT directory FROM session WHERE id=?1"
+        };
+        let directory: String = transaction
+            .query_row(sql, [session_id], |r| r.get(0))
+            .map_err(|_| "export_source_mismatch")?;
+        if directory.is_empty() || !crate::history::same_or_child(Path::new(&directory), workspace)
+        {
+            return Err("export_source_mismatch".into());
+        }
+    }
+    if v2 {
+        return v2::messages(&transaction, session_id, mode);
+    }
     let mut stmt = match transaction.prepare(
         "SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2",
     ) {
@@ -403,7 +440,10 @@ fn opencode_db_messages(
             if owner.as_deref().is_some_and(|owner| owner != session_id) {
                 return Err("export_source_mismatch".into());
             }
-            if mode.part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) {
+            if mode
+                .part_byte_cap
+                .is_some_and(|cap| data.len() as u64 > cap)
+            {
                 continue;
             }
             match serde_json::from_str::<Value>(&data) {
@@ -444,7 +484,9 @@ fn tool_row(part: &Value, part_ts: Option<String>) -> LineRow {
             .get("callID")
             .and_then(Value::as_str)
             .map(str::to_string),
-        result: if output.trim().is_empty() {
+        result: if let Some(error) = state.and_then(|s| s.get("failedResult")) {
+            Some(error.clone())
+        } else if output.trim().is_empty() {
             None
         } else {
             Some(Value::String(output.to_string()))
@@ -539,7 +581,11 @@ pub(super) fn opencode_message_rows(
                 message_rows.push(tool_row(part, part_ts));
             }
             Some("step-finish") => {
-                if let Some(usage) = opencode_usage(part) {
+                if let Some(usage) = part
+                    .get("v2Usage")
+                    .cloned()
+                    .or_else(|| opencode_usage(part))
+                {
                     pending_usage = Some(usage);
                 }
             }
@@ -566,11 +612,26 @@ pub(super) fn opencode_message_rows(
     message_rows
 }
 
+#[cfg(test)]
 pub(in crate::history) fn export_opencode_session(
     path: &Path,
     accepted: &HashSet<String>,
 ) -> Result<Vec<crate::history::Message>, String> {
-    Ok(fold_rows(opencode_rows(path, OpenCodeReadMode::EXPORT, accepted)?).messages)
+    export_opencode_in_workspace(path, None, accepted)
+}
+
+pub(in crate::history) fn export_opencode_in_workspace(
+    path: &Path,
+    workspace: Option<&Path>,
+    accepted: &HashSet<String>,
+) -> Result<Vec<crate::history::Message>, String> {
+    Ok(fold_rows(opencode_rows(
+        path,
+        workspace,
+        OpenCodeReadMode::EXPORT,
+        accepted,
+    )?)
+    .messages)
 }
 
 pub(super) fn parse_opencode_session(
@@ -578,7 +639,13 @@ pub(super) fn parse_opencode_session(
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
     fold_rows(
-        opencode_rows(path, OpenCodeReadMode::PARSE, accepted_internal_frames).unwrap_or_default(),
+        opencode_rows(
+            path,
+            None,
+            OpenCodeReadMode::PARSE,
+            accepted_internal_frames,
+        )
+        .unwrap_or_default(),
     )
 }
 
@@ -587,8 +654,8 @@ pub(super) fn scan_opencode_summary(
     accepted_internal_frames: &HashSet<String>,
 ) -> ScanSummary {
     let mut acc = ScanAcc::default();
-    for row in
-        opencode_rows(path, OpenCodeReadMode::SCAN, accepted_internal_frames).unwrap_or_default()
+    for row in opencode_rows(path, None, OpenCodeReadMode::SCAN, accepted_internal_frames)
+        .unwrap_or_default()
     {
         acc.accept(row);
     }

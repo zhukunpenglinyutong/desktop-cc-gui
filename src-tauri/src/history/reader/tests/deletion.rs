@@ -241,13 +241,20 @@ fn delete_opencode_db_removes_session_and_children() {
          INSERT INTO message VALUES('msg_a','ses_doomed');
          INSERT INTO message VALUES('msg_b','ses_keep');
          INSERT INTO part VALUES('prt_a','msg_a');
-         INSERT INTO part VALUES('prt_b','msg_b');",
+         INSERT INTO part VALUES('prt_b','msg_b');
+         CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+         INSERT INTO session_v2 VALUES('ses_keep');",
     )
     .unwrap();
     drop(conn);
 
     let address = crate::history::opencode_db_session_path(&db, "ses_doomed");
     delete_session_disk("opencode", &address).unwrap();
+    let migrated = crate::history::opencode_v2_db_session_path(&db, "ses_keep");
+    assert!(matches!(
+        delete_session_disk("opencode", &migrated).unwrap(),
+        crate::history::reader::deletion::DeleteOutcome::Refused
+    ));
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let count = |table: &str| -> i64 {
@@ -492,7 +499,7 @@ fn deleting_a_reverted_codex_session_removes_only_its_own_backups() {
     std::fs::write(&parent_backup, "parent original").unwrap();
     std::fs::write(&child_backup, "child original").unwrap();
 
-    delete_session_with_backups("codex", child_id, &child).unwrap();
+    delete_session_with_backups(&scratch.db(), "codex", child_id, &child).unwrap();
 
     assert!(!child.exists());
     assert!(!child_backup.exists());
@@ -612,4 +619,294 @@ fn opencode_delete_blocking_removes_tree_and_sqlite_backups_only_after_delete() 
 
     assert!(db_path.exists());
     assert!(refused_backup.exists(), "SQLite refusal removed its backup");
+}
+
+#[test]
+fn opencode_v2_delete_rolls_back_then_removes_only_v2_and_its_backup() {
+    let scratch = Scratch::new();
+    let app = scratch.db();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY);
+        INSERT INTO session VALUES('ses_one');
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_one'),('ses_keep');
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT);
+        INSERT INTO session_message VALUES('msg_one','ses_one'),('msg_keep','ses_keep');
+        CREATE TABLE session_part(message_id TEXT,session_id TEXT);
+        INSERT INTO session_part VALUES('msg_one','ses_one'),('msg_keep','ses_keep');
+        CREATE TABLE session_inbox(session_id TEXT REFERENCES session_v2(id) ON DELETE CASCADE);
+        INSERT INTO session_inbox VALUES('ses_one'),('ses_keep');
+        CREATE TRIGGER fail_delete BEFORE DELETE ON session_v2 BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+    let address = crate::history::opencode_v2_db_session_path(&file, "ses_one");
+    register_history_source(&app, "opencode", "ses_one", &address);
+    let backup = scratch.path("opencode.db.v2.ses_one.json.ccgui-backup");
+    let legacy = scratch.path("opencode.db.ses_one.json.ccgui-backup");
+    std::fs::write(&backup, "v2").unwrap();
+    std::fs::write(&legacy, "v1").unwrap();
+    let delete = || delete_session_blocking(&app, "opencode", "ses_one");
+    let count = |table: &str| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert!(delete().is_err());
+    assert!(backup.exists());
+    assert_eq!(count("session_message"), 2);
+    assert_eq!(count("session_part"), 2);
+    conn.execute_batch("DROP TRIGGER fail_delete;").unwrap();
+    delete().unwrap();
+    assert!(!backup.exists());
+    assert!(legacy.exists());
+    for table in [
+        "session",
+        "session_v2",
+        "session_message",
+        "session_part",
+        "session_inbox",
+    ] {
+        assert_eq!(count(table), 1, "{table}");
+    }
+    assert_eq!(
+        conn.query_row("SELECT id FROM session_v2", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ses_keep"
+    );
+    assert!(matches!(
+        delete_session_disk("opencode", &address).unwrap(),
+        DeleteOutcome::AlreadyAbsent
+    ));
+    assert_eq!(count("session"), 1);
+}
+
+#[test]
+fn opencode_v2_delete_hides_frozen_copies_across_scans_until_v1_resumes() {
+    let scratch = Scratch::new();
+    let _guard = HomeGuard::set(&scratch.0);
+    let workspace = scratch.path("project");
+    let root = workspace.join(".opencode");
+    let tree = root.join("storage/session/project");
+    std::fs::create_dir_all(&tree).unwrap();
+    let file = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_archived INTEGER, time_updated INTEGER);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+         CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);"
+    ).unwrap();
+    let ws = workspace.to_str().unwrap();
+    for id in ["ses_mixed", "ses_tree"] {
+        conn.execute(
+            "INSERT INTO session_v2 VALUES(?1,?2,NULL,NULL,20)",
+            [id, ws],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES(?1,?1,'user',1,20,?2)",
+            [id, r#"{"text":"new"}"#],
+        )
+        .unwrap();
+        std::fs::write(
+            tree.join(format!("{id}.json")),
+            serde_json::json!({"id":id,"directory":ws,"time":{"updated":5}}).to_string(),
+        )
+        .unwrap();
+    }
+    for id in ["ses_mixed", "ses_keep"] {
+        conn.execute("INSERT INTO session VALUES(?1,?2,10)", [id, ws])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES(?1,?1,10,?2)",
+            [id, r#"{"role":"user"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES(?1,?1,10,?2)",
+            [id, r#"{"type":"text","text":"old"}"#],
+        )
+        .unwrap();
+    }
+    let app = scratch.db();
+    app.0
+        .lock()
+        .execute(
+            "INSERT INTO workspaces(id,path,name) VALUES('w',?1,'project')",
+            [ws],
+        )
+        .unwrap();
+    let scan = |app: &crate::db::Db| crate::history::scanner::scan_with(app, || {}).unwrap();
+    scan(&app);
+    app.0.lock().execute_batch(
+        "CREATE TRIGGER reject_marker BEFORE INSERT ON meta WHEN NEW.key GLOB 'opencode-v2-deleted:*'
+         BEGIN SELECT RAISE(ABORT, 'marker failure'); END;",
+    ).unwrap();
+    assert!(delete_session_blocking(&app, "opencode", "ses_mixed")
+        .unwrap_err()
+        .contains("marker failure"));
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM session_message WHERE session_id='ses_mixed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    app.0
+        .lock()
+        .execute_batch("DROP TRIGGER reject_marker")
+        .unwrap();
+    // 模拟原生提交后备份清理失败。重试时只允许清理对应的备份。
+    let backup = root.join("opencode.db.v2.ses_mixed.json.ccgui-backup");
+    std::fs::create_dir(&backup).unwrap();
+    assert!(delete_session_blocking(&app, "opencode", "ses_mixed")
+        .unwrap_err()
+        .contains("remove session backup"));
+    std::fs::remove_dir(&backup).unwrap();
+    std::fs::write(&backup, "retry").unwrap();
+    for id in ["ses_mixed", "ses_tree"] {
+        assert!(crate::history::is_opencode_v2_address(
+            &session_file_path(&app, "opencode", id).unwrap()
+        ));
+        delete_session_blocking(&app, "opencode", id).unwrap();
+    }
+    assert!(!backup.exists());
+    // 模拟进程在原生提交和本地索引清理之间退出。
+    register_history_source(
+        &app,
+        "opencode",
+        "ses_mixed",
+        &crate::history::opencode_v2_db_session_path(&file, "ses_mixed"),
+    );
+    drop(app);
+    let app = scratch.db();
+    for _ in 0..2 {
+        scan(&app);
+        assert!(find_session_file_path(&app, "opencode", "ses_mixed")
+            .unwrap()
+            .is_none());
+        assert!(find_session_file_path(&app, "opencode", "ses_tree")
+            .unwrap()
+            .is_none());
+        assert!(session_file_path(&app, "opencode", "ses_keep").is_ok());
+    }
+    assert!(tree.join("ses_tree.json").exists());
+    conn.execute(
+        "INSERT INTO session_v2 VALUES('ses_tree',?1,NULL,NULL,30)",
+        [ws],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message VALUES('restored','ses_tree','user',1,30,?1)",
+        [r#"{"text":"restored"}"#],
+    )
+    .unwrap();
+    scan(&app);
+    assert!(crate::history::is_opencode_v2_address(
+        &session_file_path(&app, "opencode", "ses_tree").unwrap()
+    ));
+    assert!(find_session_file_path(&app, "opencode", "ses_mixed")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        conn.execute(
+            "UPDATE session SET time_updated=11 WHERE id='ses_mixed'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    scan(&app);
+    assert_eq!(
+        session_file_path(&app, "opencode", "ses_mixed").unwrap(),
+        crate::history::opencode_db_session_path(&file, "ses_mixed")
+    );
+}
+
+#[test]
+fn opencode_confirmed_source_and_export_cannot_follow_a_migration() {
+    let scratch = Scratch::new();
+    let app = scratch.db();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(r#"CREATE TABLE session(id TEXT,directory TEXT,time_updated INTEGER);
+        INSERT INTO session VALUES('ses_x','/ws',1);
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT);
+        INSERT INTO session_v2 VALUES('ses_x','/other');
+        CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+        INSERT INTO session_message VALUES('m','ses_x','user',1,1,'{"text":"secret"}');"#).unwrap();
+    let old = crate::history::opencode_db_session_path(&file, "ses_x");
+    let new = crate::history::opencode_v2_db_session_path(&file, "ses_x");
+    register_history_source(&app, "opencode", "ses_x", &old);
+    let export = |p: &Path| {
+        load_all_session_messages_blocking(&app, "opencode", "ses_x", "/ws", &p.to_string_lossy())
+    };
+    assert_eq!(export(&old).unwrap_err(), "export_source_mismatch");
+    app.0
+        .lock()
+        .execute("UPDATE sessions SET file_path=?1", [new.to_str().unwrap()])
+        .unwrap();
+    assert_eq!(export(&new).unwrap_err(), "export_source_mismatch");
+    let backup = scratch.path("opencode.db.v2.ses_x.json.ccgui-backup");
+    std::fs::write(&backup, "saved").unwrap();
+    for (ws, path) in [("/ws", &old), ("/other", &new)] {
+        let target =
+            serde_json::from_value(serde_json::json!({"workspacePath":ws,"filePath":path}))
+                .unwrap();
+        assert_eq!(
+            delete_confirmed_session(&app, "opencode", "ses_x", Some(target)).unwrap_err(),
+            "CCGUI_SESSION_DELETE_REFUSED"
+        );
+    }
+    assert!(backup.exists());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM session,session_v2", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    conn.execute("DELETE FROM session_v2", []).unwrap();
+    assert!(delete_session_blocking(&app, "opencode", "ses_x").is_err());
+    assert!(backup.exists());
+}
+
+#[test]
+fn opencode_v2_delete_checks_descendants_and_shared_media() {
+    let scratch = Scratch::new();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch("CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id TEXT,time_busy INTEGER,time_idle INTEGER);
+        INSERT INTO session_v2 VALUES('ses_x',NULL,1,2),('ses_c','ses_x',3,2),('ses_g','ses_c',NULL,NULL),('ses_y',NULL,NULL,NULL);
+        CREATE TABLE session_message(id TEXT,session_id TEXT);
+        INSERT INTO session_message VALUES('m','ses_c'),('g','ses_g');
+        CREATE TABLE blob(hash TEXT PRIMARY KEY);
+        CREATE TABLE blob_ref(session_id TEXT,message_id TEXT,hash TEXT);
+        INSERT INTO blob VALUES('private'),('shared');
+        INSERT INTO blob_ref VALUES('ses_c','m','private'),('ses_g','g','shared'),('ses_y','y','shared');").unwrap();
+    let path = crate::history::opencode_v2_db_session_path(&file, "ses_x");
+    let delete = || delete_session_disk("opencode", &path);
+    assert!(delete().is_err());
+    let count = |table: &str| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count("session_v2"), 4);
+    assert_eq!(count("blob_ref"), 3);
+    conn.execute("UPDATE session_v2 SET time_idle=4", [])
+        .unwrap();
+    assert!(matches!(delete().unwrap(), DeleteOutcome::Deleted));
+    assert_eq!(count("session_v2"), 1);
+    assert_eq!(count("session_message"), 0);
+    assert_eq!(count("blob_ref"), 1);
+    assert_eq!(
+        conn.query_row("SELECT hash FROM blob", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "shared"
+    );
+    assert_eq!(count("blob"), 1);
 }

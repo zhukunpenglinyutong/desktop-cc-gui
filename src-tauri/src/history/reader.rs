@@ -411,7 +411,7 @@ fn with_native_session_mutation<T>(
     session_id: &str,
     action: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let _edit = if engine == "claude" {
+    let _edit = if matches!(engine, "claude" | "opencode") {
         Some(
             processes
                 .begin_session_edit(session_id)

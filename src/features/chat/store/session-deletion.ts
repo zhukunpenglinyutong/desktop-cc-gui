@@ -14,7 +14,12 @@ export function sameSessionTarget(row: SessionMeta, target: SessionMeta) {
 
 export async function deleteSessionHistory(session: SessionMeta, t: TFunction) {
   const { engine, sessionId, workspacePath, remotePath } = session;
-  if (!session.remote) return ipc.deleteSession(engine, sessionId);
+  if (!session.remote) {
+    if (engine === "opencode") {
+      return ipc.deleteSession(engine, sessionId, { workspacePath, filePath: session.filePath });
+    }
+    return ipc.deleteSession(engine, sessionId);
+  }
   // A plugin may provide only a summary. A missing remote path never
   // authorizes deleting a local session with the same engine and ID.
   if (!remotePath?.trim()) throw new Error(t("chat.remoteSessionDeletePathMissing"));

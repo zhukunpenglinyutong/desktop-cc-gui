@@ -13,7 +13,16 @@ pub(super) enum DeleteOutcome {
     Refused,
 }
 
+#[cfg(test)]
 pub(super) fn delete_session_disk(engine: &str, path: &Path) -> Result<DeleteOutcome, String> {
+    delete_source(None, engine, path)
+}
+
+fn delete_source(
+    app: Option<&crate::db::Db>,
+    engine: &str,
+    path: &Path,
+) -> Result<DeleteOutcome, String> {
     match engine {
         "claude" | "codex" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" => {
             if engine == "claude" {
@@ -43,7 +52,7 @@ pub(super) fn delete_session_disk(engine: &str, path: &Path) -> Result<DeleteOut
         // opencode: the db row points at `storage/session/<project>/<id>.json`;
         // the transcript also lives in `storage/message/<id>/` and one
         // `storage/part/<msg>/` dir per message — all under the same storage root.
-        "opencode" => delete_opencode_session_disk(path),
+        "opencode" => delete_opencode_session_disk(app, path),
         "kimi" | "grok" | "dsh" | "minimax" => delete_dir_session_disk(engine, path),
         // 未知引擎硬失败:宁可删除报错,也不能静默跳过磁盘删除让会话在下次
         // 扫描"复活"(dsh 曾落进 kimi/grok 兜底 arm,锚定校验必失败而删不掉)。
@@ -172,11 +181,19 @@ pub(super) fn delete_dir_session_disk_anchored(
 /// (`…/storage/session/*/*.json`) anchors the removal so a corrupt db row
 /// can never point remove_dir_all at an arbitrary tree — same guard as the
 /// kimi/grok arm above.
-fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
+fn delete_opencode_session_disk(
+    app: Option<&crate::db::Db>,
+    path: &Path,
+) -> Result<DeleteOutcome, String> {
     // OpenCode ≥1.18: one SQLite file holds every session; the virtual address
     // carries the session id. Delete the row (FK cascades clear message/part).
     if let Some((db, session_id)) = crate::history::split_opencode_db_path(path) {
-        return delete_opencode_db_session(&db, &session_id);
+        return delete_opencode_db_session(
+            app,
+            &db,
+            &session_id,
+            crate::history::is_opencode_v2_address(path),
+        );
     }
     let session_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let storage = path
@@ -234,12 +251,18 @@ fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
     })
 }
 
-/// Remove one SQLite-backed OpenCode session: delete its `session` row and let
-/// the schema's `ON DELETE CASCADE` foreign keys take the message, part, todo
-/// and share rows with it. The filename + id-shape guard mirrors the storage
+/// Delete only the addressed generation. SQLite cascades handle related rows;
+/// 2.x messages and parts are also removed on schemas without those cascades.
+/// The filename + id-shape guard mirrors the storage
 /// arm so a corrupt history row can never point a delete at an arbitrary db.
-fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutcome, String> {
+fn delete_opencode_db_session(
+    app: Option<&crate::db::Db>,
+    db: &Path,
+    session_id: &str,
+    v2: bool,
+) -> Result<DeleteOutcome, String> {
     let structure_ok = session_id.starts_with("ses_")
+        && !session_id.contains(['/', '\\'])
         && db.file_name().and_then(|n| n.to_str()) == Some("opencode.db");
     if !structure_ok {
         eprintln!(
@@ -256,17 +279,139 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutco
         Err(e) => return Err(format!("stat {}: {e}", db.display())),
         Ok(_) => {}
     }
-    let conn = rusqlite::Connection::open(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let mut conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| format!("open {}: {e}", db.display()))?;
     // Cascades are off by default per connection; without this the child rows
     // would orphan rather than follow the session.
     conn.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| e.to_string())?;
-    let deleted = conn
-        .execute(
-            "DELETE FROM session WHERE id=?1",
-            rusqlite::params![session_id],
-        )
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    let has_v2 =
+        crate::history::opencode_db::has_v2_session(&tx, session_id).map_err(|e| e.to_string())?;
+    use crate::history::opencode_db::{
+        column, has_table, release_media, require_idle, LegacyCopies,
+    };
+    let err = |e: rusqlite::Error| e.to_string();
+    if !v2 && has_v2 {
+        return Ok(DeleteOutcome::Refused);
+    }
+    if v2 && !has_v2 {
+        // 仅允许重试本应用已记录的删除，外部删除后不替用户隐藏 1.x 副本。
+        if let Some(app) = app {
+            let previous = crate::history::opencode_db::deleted_copies(app)?;
+            let known = previous.get(db).and_then(|m| m.get(session_id));
+            let legacy = has_table(&tx, "session").map_err(err)?
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                        [session_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(err)?;
+            if legacy {
+                let Some(saved) = known.and_then(|copy| copy.sqlite) else {
+                    return Ok(DeleteOutcome::Refused);
+                };
+                let current: i64 = tx
+                    .query_row(
+                        "SELECT coalesce(time_updated,0) FROM session WHERE id=?1",
+                        [session_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(err)?;
+                if current != saved {
+                    return Ok(DeleteOutcome::Refused);
+                }
+            }
+            if db.with_file_name("storage").join("session").is_dir()
+                && known.and_then(|copy| copy.tree_until).is_none()
+            {
+                return Ok(DeleteOutcome::Refused);
+            }
+        }
+        return Ok(DeleteOutcome::AlreadyAbsent);
+    }
+    let mut child_backups = Vec::new();
+    let deleted = if v2 {
+        if !has_table(&tx, "session_message").map_err(err)? {
+            return Ok(DeleteOutcome::Refused);
+        }
+        let ids = if column(&tx, "session_v2", "parent_id").map_err(err)? {
+            let mut stmt = tx
+                .prepare(
+                    "WITH RECURSIVE family(id) AS (
+                SELECT id FROM session_v2 WHERE id=?1 AND parent_id IS NULL
+                UNION SELECT s.id FROM session_v2 s JOIN family f ON s.parent_id=f.id
+            ) SELECT id FROM family",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([session_id], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+        } else {
+            vec![session_id.to_string()]
+        };
+        if ids.is_empty() {
+            return Ok(DeleteOutcome::Refused);
+        }
+        let split = has_table(&tx, "session_part").map_err(err)?;
+        let mut copies = Vec::new();
+        for id in ids.iter().rev() {
+            if id != session_id {
+                if !id.starts_with("ses_")
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Ok(DeleteOutcome::Refused);
+                }
+                let path = crate::history::opencode_v2_db_session_path(db, id);
+                child_backups.extend(crate::history::edit::session_backup_files(
+                    "opencode", &path,
+                ));
+            }
+            require_idle(&tx, id)?;
+            copies.push((id, LegacyCopies::snapshot(&tx, db, id).map_err(err)?));
+            if split {
+                let foreign: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM session_part p LEFT JOIN session_message m ON m.id=p.message_id
+                     WHERE (m.session_id=?1 AND p.session_id IS NOT ?1)
+                        OR (p.session_id=?1 AND m.session_id IS NOT ?1))",
+                    [id], |r|r.get(0),
+                ).map_err(err)?;
+                if foreign {
+                    return Ok(DeleteOutcome::Refused);
+                }
+                tx.execute("DELETE FROM session_part WHERE session_id=?1", [id])
+                    .map_err(err)?;
+            }
+            release_media(&tx, id, None).map_err(err)?;
+            tx.execute("DELETE FROM session_message WHERE session_id=?1", [id])
+                .map_err(err)?;
+            if tx
+                .execute("DELETE FROM session_v2 WHERE id=?1", [id])
+                .map_err(err)?
+                != 1
+            {
+                return Ok(DeleteOutcome::Refused);
+            }
+        }
+        if let Some(app) = app {
+            for (id, copy) in copies {
+                copy.remember(app, db, id)?;
+            }
+        }
+        ids.len()
+    } else {
+        tx.execute("DELETE FROM session WHERE id=?1", [session_id])
+            .map_err(err)?
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    remove_session_backup_files(&child_backups)?;
     Ok(if deleted > 0 {
         DeleteOutcome::Deleted
     } else {
@@ -300,10 +445,17 @@ fn remove_session_backup_files(backups: &[std::path::PathBuf]) -> Result<(), Str
 /// Resolve every backup this session owns before deleting the source: a
 /// reverted rollout's `history_base` is only readable while the file exists.
 pub(super) fn delete_session_with_backups(
+    app: &crate::db::Db,
     engine: &str,
     session_id: &str,
     path: &Path,
 ) -> Result<(), String> {
+    if engine == "opencode"
+        && crate::history::split_opencode_db_path(path)
+            .is_some_and(|(_, stored_id)| stored_id != session_id)
+    {
+        return Err("CCGUI_SESSION_DELETE_REFUSED".into());
+    }
     let alternate = crate::history::scanner::alternate_rollout(engine, path);
     // Codex may be packing or resuming a rollout independently of SCAN_LOCK.
     // Never report success while another form can bring the session back.
@@ -342,7 +494,7 @@ pub(super) fn delete_session_with_backups(
         _ => crate::history::edit::session_backup_files(engine, path),
     };
     check_sibling()?;
-    match delete_session_disk(engine, path)? {
+    match delete_source(Some(app), engine, path)? {
         DeleteOutcome::Deleted | DeleteOutcome::AlreadyAbsent => {
             check_sibling()?;
             remove_session_backup_files(&backups)
@@ -351,11 +503,28 @@ pub(super) fn delete_session_with_backups(
     }
 }
 
-/// Sync body of `delete_session` (disk + db work off the main thread).
+/// Only compare against the index under SCAN_LOCK. Never use this path for I/O.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteTarget {
+    workspace_path: String,
+    file_path: String,
+}
+
+#[cfg(test)]
 pub(in crate::history) fn delete_session_blocking(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
+) -> Result<(), String> {
+    delete_confirmed_session(db, engine, session_id, None)
+}
+
+pub(super) fn delete_confirmed_session(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    expected: Option<DeleteTarget>,
 ) -> Result<(), String> {
     // A failed first turn can announce an id before its transcript is indexed.
     // Hold the scan lock through deletion so an older scan cannot reinsert it.
@@ -369,9 +538,18 @@ pub(in crate::history) fn delete_session_blocking(
             .map_err(|e| format!("scan before deleting {engine}/{session_id}: {e}"))?;
         path = find_session_file_path(db, engine, session_id)?;
     }
+    if let Some(target) = expected {
+        let matches: bool = db.read().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE engine=?1 AND session_id=?2 AND workspace_path=?3 AND file_path=?4)",
+            rusqlite::params![engine,session_id,target.workspace_path,target.file_path], |r| r.get(0)
+        ).map_err(|e|e.to_string())?;
+        if !matches || path.as_deref() != Some(Path::new(&target.file_path)) {
+            return Err("CCGUI_SESSION_DELETE_REFUSED".into());
+        }
+    }
     if let Some(path) = path {
         check_claude_path_identity(engine, session_id, &path)?;
-        delete_session_with_backups(engine, session_id, &path)?;
+        delete_session_with_backups(db, engine, session_id, &path)?;
     }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.
@@ -403,6 +581,7 @@ pub async fn delete_session(
     state: tauri::State<'_, crate::AppState>,
     engine: String,
     session_id: String,
+    expected: Option<DeleteTarget>,
 ) -> Result<(), String> {
     // A parked CLI or resident daemon keeps the transcript in memory: retire
     // or close the session before deleting so it cannot write the file back.
@@ -417,7 +596,7 @@ pub async fn delete_session(
     let processes = Arc::clone(&state.processes);
     tauri::async_runtime::spawn_blocking(move || {
         with_native_session_mutation(&processes, &engine, &session_id, || {
-            delete_session_blocking(&db, &engine, &session_id)
+            delete_confirmed_session(&db, &engine, &session_id, expected)
         })
     })
     .await

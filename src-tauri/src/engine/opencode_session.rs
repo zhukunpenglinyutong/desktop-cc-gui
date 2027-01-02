@@ -37,8 +37,7 @@ mod v2;
 use questions::{form_questions, render_questions};
 pub(crate) use questions::{form_reply_body, reply_answers};
 use questions::{park_form, park_question};
-#[cfg(test)]
-use v2::v2_usage;
+pub(crate) use v2::{v2_tool_result, v2_usage};
 
 /// The killed-flag poll cadence inside the select loop.
 const KILL_POLL: Duration = Duration::from_millis(150);

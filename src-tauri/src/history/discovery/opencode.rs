@@ -1,4 +1,5 @@
 use super::{same_or_child, SessionFile};
+use crate::history::opencode_db::{has_table, DeletedCopies};
 use std::path::{Path, PathBuf};
 
 /// OpenCode data roots holding `storage/{session,message,part}/…` and
@@ -8,6 +9,9 @@ fn opencode_data_roots(workspace: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("OPENCODE_HOME") {
         roots.push(PathBuf::from(home));
+    }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|dir| !dir.is_empty()) {
+        roots.push(PathBuf::from(dir).join("opencode"));
     }
     if let Some(dir) = dirs::data_local_dir() {
         roots.push(dir.join("opencode"));
@@ -53,33 +57,56 @@ fn read_small_json(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
     serde_json::from_str(&buf).ok()
 }
 
-/// True when a one-row probe (`SELECT 1 …`) matches. Used to feature-detect
-/// optional OpenCode schema (`session.parent_id`, the `message` table) before
-/// referencing it in a query, so a database that predates a column still
-/// scans instead of silently returning nothing.
-fn sqlite_has(conn: &rusqlite::Connection, probe: &str) -> bool {
-    conn.query_row(probe, [], |_| Ok(())).is_ok()
-}
-
-/// `AND …` fragment restricting `session` rows to those the sidebar should
-/// show: no spawned subagents (`parent_id` set) and at least one message.
-/// Empty when the schema predates `parent_id` / the `message` table, so such a
-/// database degrades to "show everything" instead of "show nothing".
-fn opencode_visible_filter(conn: &rusqlite::Connection) -> String {
-    let mut filter = String::new();
-    if sqlite_has(
-        conn,
-        "SELECT 1 FROM pragma_table_info('session') WHERE name='parent_id'",
-    ) {
-        filter.push_str(" AND parent_id IS NULL");
+/// Both generations may coexist after migration. A v2 row owns that ID,
+/// including when archived, so the frozen v1 copy cannot reappear.
+fn opencode_session_queries(
+    conn: &rusqlite::Connection,
+    visible_only: bool,
+) -> rusqlite::Result<Vec<String>> {
+    let has_v2 = has_table(conn, "session_v2")? && has_table(conn, "session_message")?;
+    let mut queries = Vec::new();
+    if has_v2 {
+        let filter = if visible_only {
+            " WHERE time_archived IS NULL AND parent_id IS NULL AND EXISTS (
+                SELECT 1 FROM session_message m WHERE m.session_id = session_v2.id
+                AND m.type IN ('user', 'assistant'))"
+        } else {
+            ""
+        };
+        queries.push(format!(
+            "SELECT id, directory, time_updated, 1 AS v2 FROM session_v2{filter}"
+        ));
     }
-    if sqlite_has(
-        conn,
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message'",
-    ) {
-        filter.push_str(" AND EXISTS (SELECT 1 FROM message m WHERE m.session_id = session.id)");
+    if has_table(conn, "session")? {
+        let mut filter = String::from(" WHERE 1=1");
+        if has_v2 {
+            filter
+                .push_str(" AND NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = session.id)");
+        }
+        if visible_only {
+            for (column, clause) in [
+                ("time_archived", " AND time_archived IS NULL"),
+                ("parent_id", " AND parent_id IS NULL"),
+            ] {
+                if conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('session') WHERE name=?1)",
+                    [column],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    filter.push_str(clause);
+                }
+            }
+            if has_table(conn, "message")? {
+                filter.push_str(
+                    " AND EXISTS (SELECT 1 FROM message m WHERE m.session_id = session.id)",
+                );
+            }
+        }
+        queries.push(format!(
+            "SELECT id, directory, time_updated, 0 AS v2 FROM session{filter}"
+        ));
     }
-    filter
+    Ok(queries)
 }
 
 /// Of `session_ids`, the subset still visible in the sidebar. `None` when the
@@ -88,6 +115,7 @@ fn opencode_visible_filter(conn: &rusqlite::Connection) -> String {
 pub(in crate::history) fn opencode_db_visible_sessions(
     db: &Path,
     session_ids: &[String],
+    deleted: &DeletedCopies,
 ) -> Option<std::collections::HashSet<String>> {
     if db.file_name().and_then(|n| n.to_str()) != Some("opencode.db") {
         return None;
@@ -95,14 +123,20 @@ pub(in crate::history) fn opencode_db_visible_sessions(
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    let mut filter = opencode_visible_filter(&conn);
-    // Discovery lists only unarchived rows; an archived one indexed earlier
-    // must leave the sidebar too.
-    if sqlite_has(
-        &conn,
-        "SELECT 1 FROM pragma_table_info('session') WHERE name='time_archived'",
-    ) {
-        filter.insert_str(0, " AND time_archived IS NULL");
+    // 迁移中的库无法确认已索引的 2.x 会话是否仍然可见。
+    if has_table(&conn, "session_v2").ok()? && !has_table(&conn, "session_message").ok()? {
+        return None;
+    }
+    let queries = opencode_session_queries(&conn, true).ok()?;
+    if queries.is_empty() {
+        return None;
+    }
+    let mut source = queries.join(" UNION ALL ");
+    // 迁移尚未写入消息时，暂留原索引和用户设置，等下一次扫描确认。
+    if has_table(&conn, "session_v2").ok()? && has_table(&conn, "session").ok()? {
+        source.push_str(" UNION ALL SELECT id,directory,time_updated,1 FROM session_v2 v
+            WHERE parent_id IS NULL AND time_archived IS NULL AND EXISTS (SELECT 1 FROM session s WHERE s.id=v.id)
+            AND NOT EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=v.id)");
     }
     let mut visible = std::collections::HashSet::new();
     // Chunk to stay well under SQLite's bound-variable limit.
@@ -110,15 +144,30 @@ pub(in crate::history) fn opencode_db_visible_sessions(
         let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("SELECT id FROM session WHERE id IN ({placeholders}){filter}");
+        let sql = format!(
+            "SELECT id,v2,coalesce(time_updated,0) FROM ({source}) WHERE id IN ({placeholders})"
+        );
         let mut stmt = conn.prepare(&sql).ok()?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                r.get::<_, String>(0)
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .ok()?;
-        for id in rows.flatten() {
-            visible.insert(id);
+        for row in rows {
+            let (id, v2, updated) = row.ok()?;
+            if v2
+                || deleted
+                    .get(db)
+                    .and_then(|rows| rows.get(&id))
+                    .and_then(|copy| copy.sqlite)
+                    != Some(updated)
+            {
+                visible.insert(id);
+            }
         }
     }
     Some(visible)
@@ -129,13 +178,24 @@ pub(in crate::history) fn opencode_db_visible_sessions(
 /// shape `{id, projectID, directory, title, time:{created,updated}}`); ≥1.18
 /// keeps one SQLite database per root (`<root>/opencode.db`). Both attribute a
 /// session to a workspace by its recorded `directory`.
-pub(in crate::history) fn discover_opencode(workspace: &Path) -> Vec<SessionFile> {
+pub(in crate::history) fn discover_opencode(
+    workspace: &Path,
+    deleted: &DeletedCopies,
+) -> Vec<SessionFile> {
     let mut out = Vec::new();
     let mut seen_sessions = std::collections::HashSet::new();
     for root in opencode_data_roots(workspace) {
-        let in_database = opencode_db_updated_times(&root);
+        let mut in_database = opencode_db_updated_times(&root);
+        if let Some(copies) = deleted.get(&root.join("opencode.db")) {
+            for (id, copy) in copies {
+                if let Some(until) = copy.tree_until {
+                    let updated = in_database.entry(id.clone()).or_insert(until);
+                    *updated = (*updated).max(until);
+                }
+            }
+        }
         discover_opencode_tree(&root, workspace, &in_database, &mut seen_sessions, &mut out);
-        discover_opencode_db(&root, workspace, &mut seen_sessions, &mut out);
+        discover_opencode_db(&root, workspace, &mut seen_sessions, &mut out, deleted);
     }
     out
 }
@@ -155,7 +215,14 @@ pub(in crate::history) fn opencode_db_updated_times(
     else {
         return Default::default();
     };
-    let Ok(mut stmt) = conn.prepare("SELECT id, time_updated FROM session") else {
+    let Ok(queries) = opencode_session_queries(&conn, false) else {
+        return Default::default();
+    };
+    if queries.is_empty() {
+        return Default::default();
+    }
+    let source = queries.join(" UNION ALL ");
+    let Ok(mut stmt) = conn.prepare(&format!("SELECT id, time_updated FROM ({source})")) else {
         return Default::default();
     };
     let Ok(rows) = stmt.query_map([], |r| {
@@ -284,6 +351,7 @@ fn discover_opencode_db(
     workspace: &Path,
     seen_sessions: &mut std::collections::HashSet<String>,
     out: &mut Vec<SessionFile>,
+    deleted: &DeletedCopies,
 ) {
     let db = root.join("opencode.db");
     if !db.is_file() {
@@ -296,42 +364,54 @@ fn discover_opencode_db(
     else {
         return;
     };
-    // Since 1.18 a spawned subagent is its own `session` row: `parent_id` is
-    // set and `directory` is the parent's workspace, so an unfiltered scan
-    // lists every subagent next to its parent — the same duplicate-conversation
-    // problem the codex/dsh subagent arms below already drop (the live turn
-    // surfaces subagents in the subagent strip instead). A row that never
-    // received a message is an abandoned new-chat and belongs in the same
-    // bucket. `opencode_visible_filter` probes the columns/tables first: a
-    // database whose schema predates them degrades to "list everything".
-    let query = format!(
-        "SELECT id, directory FROM session WHERE time_archived IS NULL{} \
-         ORDER BY time_updated DESC LIMIT ?1",
-        opencode_visible_filter(&conn)
-    );
+    let Ok(queries) = opencode_session_queries(&conn, true) else {
+        return;
+    };
+    if queries.is_empty() {
+        return;
+    }
+    let source = queries.join(" UNION ALL ");
+    let query = format!("SELECT id, directory, v2, coalesce(time_updated,0) FROM ({source}) ORDER BY time_updated DESC, id");
     let Ok(mut stmt) = conn.prepare(&query) else {
         return;
     };
-    let Ok(rows) = stmt.query_map([MAX_OPENCODE_SESSION_FILES as i64], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
     }) else {
         return;
     };
-    for row in rows.flatten() {
-        let (session_id, directory) = row;
-        if session_id.is_empty() || directory.is_empty() {
+    // 在工作区匹配之后再限制数量，避免其他项目占满整个配额。
+    let copies = deleted.get(&db);
+    let matching = rows.flatten().filter(|(id, directory, v2, updated)| {
+        !id.is_empty()
+            && !id.contains(crate::history::OPENCODE_DB_SEP)
+            && !directory.is_empty()
+            && same_or_child(Path::new(directory), workspace)
+            && (*v2
+                || copies
+                    .and_then(|rows| rows.get(id))
+                    .and_then(|copy| copy.sqlite)
+                    != Some(*updated))
+    });
+    for (session_id, _, v2, _) in matching.take(MAX_OPENCODE_SESSION_FILES) {
+        if !seen_sessions.insert(session_id.clone()) {
             continue;
         }
-        if !same_or_child(Path::new(&directory), workspace)
-            || !seen_sessions.insert(session_id.clone())
-        {
-            continue;
-        }
+        let file_path = if v2 {
+            crate::history::opencode_v2_db_session_path(&db, &session_id)
+        } else {
+            crate::history::opencode_db_session_path(&db, &session_id)
+        };
         out.push(SessionFile {
             engine: "opencode",
             session_id: session_id.clone(),
             workspace_path: workspace.to_string_lossy().to_string(),
-            file_path: crate::history::opencode_db_session_path(&db, &session_id),
+            file_path,
         });
     }
 }
