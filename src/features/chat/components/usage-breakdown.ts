@@ -1,4 +1,4 @@
-import { parseUsage } from "../usage";
+import { parseUsage, reportedContextWindow } from "../usage";
 
 type UsagePartKind = "input" | "output" | "cacheRead" | "cacheWrite" | "total";
 
@@ -17,7 +17,12 @@ export interface UsageBreakdown {
 
 export function usageBreakdown(usage: unknown, maxTokens: number): UsageBreakdown | null {
   const u = parseUsage(usage);
-  if (!u) return null;
+  if (!u) {
+    // A zero-token usage_update still carries the real window; render 0%
+    // instead of dropping the gauge until the first model call reports tokens.
+    if (!reportedContextWindow(usage)) return null;
+    return { pct: 0, parts: [{ kind: "total", tokens: 0 }] };
+  }
   const parts = [
     { kind: "input" as const, tokens: u.input },
     { kind: "output" as const, tokens: u.output },

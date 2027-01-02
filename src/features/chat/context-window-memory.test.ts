@@ -101,4 +101,24 @@ describe("context window memory", () => {
       resolveContextMax({ usage: undefined, engine: "pi", model: "x" }),
     ).toBe(ASSUMED_CONTEXT_WINDOW);
   });
+
+  it("uses a zero-token usage_update's window instead of the 200k guess", () => {
+    // agy's first ACP usage_update can be 0/1M: no tokens yet, but the
+    // denominator is already real and must not fall back to 200k.
+    const usage = { input_tokens: 0, model_context_window: 1_048_576 };
+    expect(
+      resolveContextMax({
+        usage,
+        engine: "agy",
+        model: "gemini-4-neon-high",
+      }),
+    ).toBe(1_048_576);
+    expect(
+      resolveContextMax({
+        usage: { input_tokens: 10, total_tokens: 10 },
+        engine: "agy",
+        model: "gemini-4-neon-high",
+      }),
+    ).toBe(ASSUMED_CONTEXT_WINDOW);
+  });
 });

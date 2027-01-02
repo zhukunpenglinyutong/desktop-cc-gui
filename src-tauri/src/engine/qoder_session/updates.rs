@@ -261,13 +261,24 @@ pub(crate) fn project_session_update(
 
 /// Kimi and MiniMax send current occupancy and window as a pair.
 pub(crate) fn usage_update(params: &Value) -> Option<Value> {
-    let update = &params["update"];
+    usage_update_fields(params.get("update").unwrap_or(params))
+}
+
+/// ACP `usage_update { used, size }` object -> frontend usage snapshot.
+/// `size` is the model's real context window; some dialects spell it `total`
+/// or `context_window`. A missing `used` or a non-positive window is ignored
+/// so the frontend keeps its fallback denominator.
+pub(crate) fn usage_update_fields(update: &Value) -> Option<Value> {
     if update["sessionUpdate"] != "usage_update" {
         return None;
     }
-    Some(
-        json!({"input_tokens": update["used"].as_u64()?, "model_context_window": update["size"].as_u64()?}),
-    )
+    let used = update["used"].as_u64()?;
+    let size = update["size"]
+        .as_u64()
+        .or_else(|| update["total"].as_u64())
+        .or_else(|| update["context_window"].as_u64())
+        .or_else(|| update["contextWindow"].as_u64())?;
+    (size > 0).then(|| json!({"input_tokens": used, "model_context_window": size}))
 }
 
 /// Keep tool names by id across updates. Some completions omit the name.
