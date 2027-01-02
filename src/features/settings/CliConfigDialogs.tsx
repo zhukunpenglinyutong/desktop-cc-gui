@@ -32,6 +32,8 @@ export function CliProviderDialog({ cli }: { cli: CliConfigState }) {
               settingsJson: engine === "claude" ? claudeSettingsJson(dialog.entry.raw) : "",
               configToml: engine === "codex" ? codexConfigToml(dialog.entry.raw) : "",
               authJson: engine === "codex" ? codexAuthJson(dialog.entry.raw) : "",
+              wireProtocol: engine === "agy" ? dialog.entry.wireProtocol : undefined,
+              models: dialog.entry.models,
             }
           : undefined
       }

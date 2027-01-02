@@ -213,12 +213,12 @@ fn dsh_local_catalog_cache_key_tracks_configured_origin() {
     let mut settings = crate::settings::AppSettings::default();
     settings.dsh_host = Some("127.0.0.1".to_string());
     settings.dsh_port = Some(7777);
-    let k1 = local_catalog_cache_key(&settings, "dsh", "dsh");
+    let k1 = local_catalog_cache_key(&settings, "dsh", "dsh", None);
     settings.dsh_port = Some(8888);
-    let k2 = local_catalog_cache_key(&settings, "dsh", "dsh");
+    let k2 = local_catalog_cache_key(&settings, "dsh", "dsh", None);
     assert_ne!(k1, k2);
     assert_eq!(
-        local_catalog_cache_key(&settings, "claude", "claude"),
+        local_catalog_cache_key(&settings, "claude", "claude", None),
         "claude"
     );
 }

@@ -155,12 +155,13 @@ export const conversationCommands = {
    *  clipboard still carries the item (Linux has no native bridge). */
   setClipboardFilePaths: (paths: string[]) =>
     invoke<void>("clipboard_set_file_paths", { paths }),
-  listEngineModels: (engine: string, workspace?: string, force?: boolean) =>
+  listEngineModels: (engine: string, workspace?: string, force?: boolean, providerId?: string) =>
     withGrantRetry(() =>
       invoke<EngineCatalog>("list_engine_models", {
         engine,
         workspace: workspace ?? null,
         ...(force ? { force: true } : {}),
+        ...(providerId ? { providerId } : {}),
       }),
     ),
   // history

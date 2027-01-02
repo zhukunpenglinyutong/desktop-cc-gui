@@ -183,6 +183,28 @@ fn resolve_wire_uses_the_channel_fields_per_engine() {
     assert_eq!(wire.kind, "openai");
     assert_eq!(wire.base_url, "https://api.moonshot.cn/v1");
     assert_eq!(wire.api_key, "sk-kimi");
+
+    let agy_genai = json!({
+        "baseUrl": "https://gw.example",
+        "apiKey": "sk-agy",
+        "wireProtocol": "genai",
+        "models": ["gemini-2.5-pro", "claude-sonnet-4-6"]
+    });
+    let wire = resolve_wire("agy", &agy_genai, None).unwrap();
+    assert_eq!(wire.kind, "genai");
+    assert_eq!(wire.base_url, "https://gw.example");
+    assert_eq!(wire.api_key, "sk-agy");
+    assert_eq!(wire.model, "gemini-2.5-pro");
+
+    let agy_openai = json!({
+        "baseUrl": "https://gw.example",
+        "apiKey": "sk-agy",
+        "wireProtocol": "openai",
+        "model": "deepseek-r1"
+    });
+    let wire = resolve_wire("agy", &agy_openai, None).unwrap();
+    assert_eq!(wire.kind, "openai");
+    assert_eq!(wire.model, "deepseek-r1");
 }
 
 #[test]
@@ -197,6 +219,80 @@ fn resolve_wire_reports_what_the_channel_is_missing() {
         .contains("model"));
     let empty = json!({});
     assert!(resolve_wire("codex", &empty, None).is_err());
+
+    // Non-agy engines must not use `models[]` as a review model fallback.
+    let kimi_models_only = json!({
+        "baseUrl": "https://api.moonshot.cn/v1",
+        "apiKey": "sk-kimi",
+        "models": ["kimi-k2"]
+    });
+    assert!(resolve_wire("kimi", &kimi_models_only, None)
+        .unwrap_err()
+        .contains("model"));
+
+    // agy must read only AGY_LLM_GATEWAY_* and never mix residual OPENAI_* keys.
+    let agy_residual_only = json!({
+        "env": {
+            "OPENAI_BASE_URL": "https://wrong.example/v1",
+            "OPENAI_API_KEY": "sk-wrong"
+        },
+        "model": "gemini-2.5-pro"
+    });
+    assert!(resolve_wire("agy", &agy_residual_only, None)
+        .unwrap_err()
+        .contains("base URL"));
+
+    let agy_with_residual = json!({
+        "env": {
+            "OPENAI_BASE_URL": "https://wrong.example/v1",
+            "OPENAI_API_KEY": "sk-wrong",
+            "AGY_LLM_GATEWAY_URL": "https://right.example/proxy/v1",
+            "AGY_LLM_GATEWAY_API_KEY": "sk-right",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai"
+        },
+        "models": ["gemini-2.5-pro"]
+    });
+    let wire = resolve_wire("agy", &agy_with_residual, None).unwrap();
+    assert_eq!(wire.base_url, "https://right.example/proxy");
+    assert_eq!(wire.api_key, "sk-right");
+    assert_eq!(wire.kind, "genai");
+}
+
+#[tokio::test]
+async fn call_channel_stops_on_401_without_trying_fallback_url() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        hits_server.fetch_add(1, Ordering::SeqCst);
+        let mut buf = vec![0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let body = r#"{"error":{"message":"invalid api key"}}"#;
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+    });
+
+    let wire = Wire {
+        kind: "genai",
+        base_url: format!("http://{addr}"),
+        api_key: "sk-bad".into(),
+        model: "gemini-2.5-pro".into(),
+    };
+    let err = call_channel(&wire, "整理对话").await.unwrap_err();
+    server.await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "401 must not retry fallback URL");
+    assert!(err.contains("401"), "expected 401 in error: {err}");
+    assert!(err.contains("invalid api key"), "expected body in error: {err}");
 }
 
 #[test]
@@ -231,6 +327,42 @@ fn request_urls_and_bodies_follow_the_wire() {
         ]
     );
     assert_eq!(request_body(&openai, "x")["temperature"], 0);
+
+    let genai = Wire {
+        kind: "genai",
+        base_url: "https://gw.example/".into(),
+        api_key: "k".into(),
+        model: "models/gemini-2.5-pro".into(),
+    };
+    assert_eq!(
+        request_urls(&genai),
+        vec![
+            "https://gw.example/v1beta/models/gemini-2.5-pro:generateContent",
+            "https://gw.example/models/gemini-2.5-pro:generateContent",
+        ]
+    );
+    let genai_v1beta = Wire {
+        base_url: "https://gw.example/v1beta".into(),
+        ..genai.clone()
+    };
+    assert_eq!(
+        request_urls(&genai_v1beta),
+        vec!["https://gw.example/v1beta/models/gemini-2.5-pro:generateContent"]
+    );
+    let genai_v1 = Wire {
+        base_url: "https://gw.example/proxy/v1".into(),
+        ..genai.clone()
+    };
+    assert_eq!(
+        request_urls(&genai_v1),
+        vec![
+            "https://gw.example/proxy/v1beta/models/gemini-2.5-pro:generateContent",
+            "https://gw.example/proxy/models/gemini-2.5-pro:generateContent",
+        ]
+    );
+    let genai_body = request_body(&genai, "整理对话");
+    assert_eq!(genai_body["contents"][0]["parts"][0]["text"], "整理对话");
+    assert_eq!(genai_body["generationConfig"]["temperature"], 0);
 }
 
 #[test]
@@ -276,6 +408,29 @@ fn reply_text_understands_all_three_shapes() {
         )
         .as_deref(),
         Some("ok")
+    );
+    let genai = Wire {
+        kind: "genai",
+        base_url: String::new(),
+        api_key: String::new(),
+        model: String::new(),
+    };
+    assert_eq!(
+        reply_text(
+            &genai,
+            &json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"thought": true, "text": "thinking..."},
+                            {"text": "{\"memory_ops\":[]}"},
+                        ]
+                    }
+                }]
+            })
+        )
+        .as_deref(),
+        Some("{\"memory_ops\":[]}")
     );
     assert!(reply_text(&openai, &json!({"choices":[]})).is_none());
 }

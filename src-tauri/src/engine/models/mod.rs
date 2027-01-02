@@ -53,14 +53,19 @@ mod dsh;
 mod probe;
 mod toml_catalog;
 
-pub(crate) use cache::invalidate_local_catalog;
+pub(crate) use agy::probe_agy_gateway_models;
+pub(crate) use cache::{
+    agy_channel_cache_fingerprint, invalidate_agy_catalog_fingerprints, invalidate_local_catalog,
+};
 use cache::{
     local_catalog_cache_key, resolve_local_catalog_with, LOCAL_CATALOG_FAILURE_COOLDOWN,
     LOCAL_CATALOG_TTL, PI_FAMILY_LOCAL_CATALOG_TTL,
 };
 use dsh::{dsh_catalog, dsh_probe};
 pub(super) use dsh::{dsh_default, dsh_selector};
-pub(super) use probe::{run_probe, run_probe_detailed, ProbeError};
+pub(super) use probe::{
+    run_probe, run_probe_detailed, run_probe_with_env, run_probe_with_env_budget, ProbeError,
+};
 use toml_catalog::parse_top_level_toml_string;
 pub(super) use toml_catalog::{alias_table_catalog, config_toml_model, AliasFields};
 
@@ -155,6 +160,7 @@ pub async fn list_engine_models(
     engine: String,
     workspace: Option<String>,
     force: Option<bool>,
+    provider_id: Option<String>,
 ) -> Result<EngineCatalog, String> {
     // 停用 (设置 → CLI 管理) gates the catalog too: every branch below either
     // runs the engine's CLI here or asks the distro to (`opencode models`,
@@ -169,21 +175,31 @@ pub async fn list_engine_models(
     {
         return Ok(remote_catalog(&engine, &transport).await);
     }
-    // Settings read + binary resolution touch the filesystem: keep them off
-    // the async worker.
-    let (bin_key, cache_key) = {
+    // Settings read, binary resolution, and agy channel resolution touch the
+    // filesystem: capture one consistent snapshot off the async worker so the
+    // cache key and the probed env can never diverge across a channel switch.
+    let (bin_key, cache_key, agy_channel_env) = {
         let engine_for_bin = engine.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let provider_for_bin = provider_id.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let settings = crate::settings::read_settings().unwrap_or_default();
             let bin = super::engine_bin(&settings, &engine_for_bin);
-            let key = local_catalog_cache_key(&settings, &engine_for_bin, &bin);
-            (bin, key)
+            let agy_env = if engine_for_bin == "agy" {
+                crate::config::resolve_provider("agy", provider_for_bin.as_deref())?
+                    .map(|provider| crate::provider_files::channel_env("agy", &provider))
+                    .transpose()?
+            } else {
+                None
+            };
+            let key =
+                local_catalog_cache_key(&settings, &engine_for_bin, &bin, agy_env.as_ref());
+            Ok((bin, key, agy_env))
         })
         .await
-        .map_err(|e| format!("engine bin lookup failed: {e}"))?
+        .map_err(|e| format!("engine bin lookup failed: {e}"))??
     };
     resolve_local_catalog_with(&engine, &cache_key, force.unwrap_or(false), |last_good| {
-        probe_local_catalog(&engine, &bin_key, last_good)
+        probe_local_catalog(&engine, &bin_key, agy_channel_env.as_ref(), last_good)
     })
     .await
 }
@@ -208,6 +224,7 @@ async fn remote_catalog(
 async fn probe_local_catalog(
     engine: &str,
     bin: &str,
+    agy_channel_env: Option<&std::collections::HashMap<String, String>>,
     last_good: Option<EngineCatalog>,
 ) -> Result<ProbedCatalog, String> {
     // Non-pi engines cache only an authoritative/probed result for the base
@@ -243,7 +260,7 @@ async fn probe_local_catalog(
             }
         }
         "dsh" => dsh_probe(dsh_catalog().await?),
-        "agy" => authoritative(agy_catalog().await),
+        "agy" => authoritative(agy::agy_catalog(bin, agy_channel_env).await),
         "opencode" => cached(opencode_catalog().await),
         "qoder" => cached((qoder_catalog("qoder").await?, true)),
         "qoder-cn" => cached((qoder_catalog("qoder-cn").await?, true)),
@@ -256,12 +273,6 @@ async fn probe_local_catalog(
         // picker from the configured provider channels.
         _ => cached((EngineCatalog::authoritative(Vec::new()), false)),
     })
-}
-
-async fn agy_catalog() -> EngineCatalog {
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = super::engine_bin(&settings, "agy");
-    agy::agy_catalog(&bin).await
 }
 
 async fn opencode_catalog() -> (EngineCatalog, bool) {

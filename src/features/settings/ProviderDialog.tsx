@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import X from "lucide-react/dist/esm/icons/x";
 import { Button } from "@/components/base/buttons/button";
 import { ModalShell } from "@/components/dialogs";
-import type { EngineId } from "./providers";
+import type { AgyWireProtocol, EngineId } from "./providers";
 import { ProviderFormSections } from "./ProviderFormSections";
 import { useProviderForm } from "./useProviderForm";
 
@@ -33,6 +33,10 @@ export interface ProviderFormValue {
   configToml: string;
   /** codex: auth.json text → stored as settingsConfig.auth. */
   authJson: string;
+  /** agy: gateway wire protocol ("openai" | "genai"). */
+  wireProtocol?: AgyWireProtocol;
+  /** Persisted model ids fetched from the gateway. */
+  models?: string[];
 }
 
 interface ProviderDialogProps {
@@ -54,6 +58,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel, bus
   return (
     <ModalShell
       onClose={onCancel}
+      label={title}
       className="max-h-[calc(100vh-48px)] w-[560px] max-w-[calc(100vw-32px)] overflow-y-auto p-6"
     >
       <div className="flex items-start justify-between gap-4">
@@ -84,7 +89,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel, bus
           <Button variant="secondary" size="small" onClick={onCancel}>
             {t("common.cancel")}
           </Button>
-          <Button type="submit" size="small" disabled={busy || !form.valid}>
+          <Button type="submit" size="small" disabled={busy || form.fetching || !form.valid}>
             {t("common.confirm")}
           </Button>
         </div>

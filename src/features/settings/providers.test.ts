@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { familyAliasOfEnvKey, providerFamilyModels, stripConventionEnv } from "./providers";
+import {
+  agyWireProtocol,
+  familyAliasOfEnvKey,
+  providerEntries,
+  providerFamilyModels,
+  providerModels,
+  stripConventionEnv,
+} from "./providers";
 
 describe("familyAliasOfEnvKey", () => {
   it("derives the alias id from the CLI's family env key shape", () => {
@@ -71,5 +78,95 @@ describe("stripConventionEnv", () => {
     expect(stripped.settingsConfig).toEqual({
       env: { CODEBUDDY_INTERNET_ENVIRONMENT: "cloudhosted" },
     });
+  });
+
+  it("strips agy gateway convention env keys while keeping custom env", () => {
+    const stripped = stripConventionEnv("agy", {
+      env: {
+        AGY_LLM_GATEWAY_URL: "https://old.example",
+        AGY_LLM_GATEWAY_API_KEY: "sk-old",
+        AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+        AGY_LLM_GATEWAY_EXTRA_MODELS: "extra-1",
+      },
+    });
+    expect(stripped.env).toEqual({ AGY_LLM_GATEWAY_EXTRA_MODELS: "extra-1" });
+  });
+});
+
+describe("agy gateway helpers", () => {
+  it("normalizes wireProtocol with genai fallback and reads env-backed entries", () => {
+    expect(agyWireProtocol({ wireProtocol: "openai" })).toBe("openai");
+    expect(agyWireProtocol({ wireProtocol: "genai" })).toBe("genai");
+    expect(agyWireProtocol({})).toBe("genai");
+    expect(
+      agyWireProtocol({ env: { AGY_LLM_GATEWAY_WIRE_PROTOCOL: "OpenAI" } }),
+    ).toBe("openai");
+
+    expect(providerModels({ models: [" m1 ", "m2", "m1", ""] })).toEqual(["m1", "m2"]);
+
+    const entries = providerEntries("agy", {
+      current: "gw",
+      providers: {
+        gw: {
+          name: "Relay",
+          env: {
+            AGY_LLM_GATEWAY_URL: "https://gw.example",
+            AGY_LLM_GATEWAY_API_KEY: "sk-1",
+            AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+          },
+          models: ["deepseek-r1", "claude-sonnet-4-6"],
+        },
+      },
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      id: "gw",
+      name: "Relay",
+      baseUrl: "https://gw.example",
+      apiKey: "sk-1",
+      wireProtocol: "openai",
+      models: ["deepseek-r1", "claude-sonnet-4-6"],
+    });
+  });
+
+  it("matches backend precedence (settingsConfig.env > env > flat) and scopes models[] to agy", () => {
+    const raw = {
+      name: "Mixed",
+      baseUrl: "https://flat.example",
+      apiKey: "sk-flat",
+      wireProtocol: "openai",
+      env: {
+        AGY_LLM_GATEWAY_URL: "https://env.example",
+        AGY_LLM_GATEWAY_API_KEY: "sk-env",
+        AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+      },
+      settingsConfig: {
+        env: {
+          AGY_LLM_GATEWAY_URL: "https://nested.example",
+          AGY_LLM_GATEWAY_API_KEY: "sk-nested",
+          AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai",
+        },
+      },
+    };
+    expect(agyWireProtocol(raw)).toBe("genai");
+    const agyEntries = providerEntries("agy", { current: "m", providers: { m: raw } });
+    expect(agyEntries[0]).toMatchObject({
+      baseUrl: "https://nested.example",
+      apiKey: "sk-nested",
+      wireProtocol: "genai",
+    });
+
+    const kimiEntries = providerEntries("kimi", {
+      current: "k",
+      providers: {
+        k: {
+          name: "Kimi",
+          baseUrl: "https://api.moonshot.cn/v1",
+          apiKey: "sk-k",
+          models: ["kimi-k2"],
+        },
+      },
+    });
+    expect(kimiEntries[0].models).toBeUndefined();
   });
 });

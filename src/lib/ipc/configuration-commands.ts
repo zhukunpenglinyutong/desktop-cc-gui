@@ -97,9 +97,19 @@ export const configurationCommands = {
     invoke<CcSwitchImportResult>("import_cc_switch", { engine }),
   importCcSwitchFromPath: (path: string, engine: string) =>
     invoke<CcSwitchImportResult>("import_cc_switch_from_path", { path, engine }),
-  /** 拉取模型: probe the channel's /v1/models endpoint for its model list. */
-  fetchProviderModels: (baseUrl: string, apiKey: string) =>
-    invoke<ProviderModelList>("fetch_provider_models", { baseUrl, apiKey }),
+  /** 拉取模型: probe the channel's model list endpoint (or agy CLI for agy). */
+  fetchProviderModels: (
+    baseUrl: string,
+    apiKey: string,
+    engine?: string,
+    wireProtocol?: string,
+  ) =>
+    invoke<ProviderModelList>("fetch_provider_models", {
+      baseUrl,
+      apiKey,
+      ...(engine ? { engine } : {}),
+      ...(wireProtocol ? { wireProtocol } : {}),
+    }),
   // Local execution permissions are independent of the AppSettings cache.
   getPiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
     desktopPermission(`pi-trust:${workspaceId}`, "get_pi_workspace_trust", { workspaceId, workspacePath }),

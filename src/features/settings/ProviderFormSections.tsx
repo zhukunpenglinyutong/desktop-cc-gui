@@ -9,7 +9,7 @@ import { Input } from "@/components/base/input/input";
 import { TextArea } from "@/components/base/input/textarea";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { cx } from "@/utils/cx";
-import type { EngineId } from "./providers";
+import type { AgyWireProtocol, EngineId } from "./providers";
 import {
   CLAUDE_MODEL_SLOTS,
   isOfficialAnthropicEndpoint,
@@ -129,26 +129,42 @@ function ProxyPresetSection({ engine, form }: SectionProps) {
 /** 拉取模型 button plus its result/error readout; the fetched ids feed the
  *  shared datalist behind the model inputs. */
 function FetchModelsControl({ form }: { form: ProviderForm }) {
-  const { fetching, fetchError: error, fetchedModels } = form;
+  const { fetching, fetchError: error, fetchedModels, fetchSource } = form;
   const count = fetchedModels.length;
+  const savedCount = form.value.models?.length ?? 0;
   const { t } = useTranslation();
   return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        onClick={() => void form.handleFetchModels()}
-        disabled={fetching || !form.value.baseUrl.trim()}
-        className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover disabled:opacity-50"
-      >
-        {fetching ? t("settings.cliFetchModelsLoading") : t("settings.cliFetchModels")}
-      </button>
-      {error ? (
-        <span className="text-body-2-regular text-text-error-primary">{error}</span>
-      ) : count > 0 ? (
-        <span className="text-body-2-regular text-text-tertiary">
-          {t("settings.cliFetchModelsCount", { count })}
-        </span>
-      ) : null}
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void form.handleFetchModels()}
+          disabled={fetching || !form.value.baseUrl.trim()}
+          className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover disabled:opacity-50"
+        >
+          {fetching ? t("settings.cliFetchModelsLoading") : t("settings.cliFetchModels")}
+        </button>
+        {error ? (
+          <span className="text-body-2-regular text-text-error-primary">{error}</span>
+        ) : count > 0 ? (
+          <span className="text-body-2-regular text-text-tertiary">
+            {t("settings.cliFetchModelsCount", { count })}
+            {fetchSource === "cli" ? ` · ${t("settings.cliFetchModelsCliVerified")}` : ""}
+          </span>
+        ) : savedCount > 0 ? (
+          <span className="text-body-2-regular text-text-tertiary">
+            {t("settings.cliSavedModelsCount", { count: savedCount })}
+          </span>
+        ) : null}
+      </div>
+      {!fetching && !error && count > 0 && fetchSource === "http_fallback" && (
+        <p
+          role="status"
+          className="rounded-lg border border-border-button-default bg-background-tertiary-warning px-2.5 py-1.5 text-body-2-regular text-text-warning-primary"
+        >
+          {t("settings.cliFetchModelsHttpFallback")}
+        </p>
+      )}
     </div>
   );
 }
@@ -156,7 +172,7 @@ function FetchModelsControl({ form }: { form: ProviderForm }) {
 function ModelOptions({ form }: { form: ProviderForm }) {
   return (
     <datalist id={FETCH_DATALIST_ID}>
-      {form.fetchedModels.map((model) => (
+      {form.availableModels.map((model) => (
         <option key={model} value={model} />
       ))}
     </datalist>
@@ -168,6 +184,7 @@ export function ProviderFormSections(props: SectionProps) {
   const { engine, form } = props;
   const Editor = engine === "claude" ? ClaudeFormSections
     : engine === "codex" ? CodexFormSections
+    : engine === "agy" ? AgyFormSections
     : FlatModelSection;
   return (
     <>
@@ -354,6 +371,68 @@ function ClaudeJsonEditor({ form }: { form: ProviderForm }) {
         </>
       )}
     </div>
+  );
+}
+
+const AGY_PROTOCOLS: readonly {
+  value: AgyWireProtocol;
+  labelKey: "settings.cliWireProtocolGenai" | "settings.cliWireProtocolOpenai";
+  descKey: "settings.cliWireProtocolGenaiDesc" | "settings.cliWireProtocolOpenaiDesc";
+}[] = [
+  {
+    value: "genai",
+    labelKey: "settings.cliWireProtocolGenai",
+    descKey: "settings.cliWireProtocolGenaiDesc",
+  },
+  {
+    value: "openai",
+    labelKey: "settings.cliWireProtocolOpenai",
+    descKey: "settings.cliWireProtocolOpenaiDesc",
+  },
+];
+
+/** Antigravity (agy) gateway section: wire protocol selector + 拉取模型 + model input. */
+function AgyFormSections({ form }: { form: ProviderForm }) {
+  const { t } = useTranslation();
+  const current = form.value.wireProtocol ?? "genai";
+  return (
+    <>
+      <div className="flex flex-col gap-2">
+        <p className="text-body-2-medium text-text-secondary">
+          {t("settings.cliWireProtocol")}
+        </p>
+        <div className="grid grid-cols-2 gap-2">
+          {AGY_PROTOCOLS.map((option) => {
+            const selected = current === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => form.patch({ wireProtocol: option.value })}
+                className={cx(
+                  "flex cursor-pointer flex-col items-start gap-0.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                  selected
+                    ? "border-border-focus-ring bg-background-secondary-default text-text-primary"
+                    : "border-border-button-default text-text-secondary hover:bg-background-secondary-hover",
+                )}
+              >
+                <span className="text-body-2-medium text-text-primary">
+                  {t(option.labelKey)}
+                </span>
+                <span className="text-[11px] text-text-tertiary">
+                  {t(option.descKey)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="text-body-2-regular text-text-tertiary">
+          {t("settings.cliWireProtocolHint")}
+        </p>
+      </div>
+      <FlatModelSection form={form} />
+    </>
   );
 }
 

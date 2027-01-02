@@ -20,6 +20,7 @@ vi.mock("@/lib/ipc", () => ({
     dshHostStatus: vi.fn(async () => ({ running: false, installed: false })),
     getOmpWorkspaceExtensions: vi.fn(),
     setOmpWorkspaceExtensions: vi.fn(),
+    fetchProviderModels: vi.fn(),
   },
 }));
 // The auth section owns its own ipc state; CliConfigBody only places it.
@@ -32,6 +33,7 @@ import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import { CliEngineSettingsCard } from "./CliEngineSettingsCard";
 import { CliConfigBody } from "./CliConfigBody";
+import { ProviderDialog } from "./ProviderDialog";
 import type { CliConfigState } from "./useCliConfig";
 
 // React 18's act() requires this flag to be set by the test environment.
@@ -406,5 +408,168 @@ describe("workspace extension switches", () => {
   it("does not offer the extension switch for unrelated engines", async () => {
     await render({ engine: "claude" });
     expect(toggle()).toBeNull();
+  });
+});
+
+describe("Antigravity (agy) gateway channel UI", () => {
+  let container: HTMLDivElement;
+  let root: Root | null;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    container.remove();
+  });
+
+  it("renders GenAI and OpenAI protocol badges on agy channel rows", async () => {
+    const cli = makeCli({
+      engine: "agy",
+      entries: [
+        {
+          id: "gw-genai",
+          name: "Native GW",
+          remark: "",
+          baseUrl: "https://genai.example",
+          apiKey: "sk-1",
+          model: "",
+          wireProtocol: "genai",
+          raw: { wireProtocol: "genai" },
+        },
+        {
+          id: "gw-openai",
+          name: "Compat GW",
+          remark: "",
+          baseUrl: "https://openai.example",
+          apiKey: "sk-2",
+          model: "deepseek-r1",
+          wireProtocol: "openai",
+          raw: { wireProtocol: "openai" },
+        },
+      ],
+    });
+    await act(async () => root!.render(<CliConfigBody cli={cli} />));
+    expect(container.textContent).toContain("Native GW");
+    expect(container.textContent).toContain("GenAI");
+    expect(container.textContent).toContain("Compat GW");
+    expect(container.textContent).toContain("OpenAI");
+  });
+
+  it("renders agy wire protocol selector in ProviderDialog, sets dialog aria-label, and switches selection", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const onSubmit = vi.fn();
+    await act(async () =>
+      root!.render(
+        <ProviderDialog
+          engine="agy"
+          title="Add agy"
+          initial={{
+            name: "GW",
+            remark: "",
+            baseUrl: "https://gw.example",
+            apiKey: "sk-1",
+            model: "",
+            settingsJson: "",
+            configToml: "",
+            authJson: "",
+            wireProtocol: "genai",
+            models: ["gemini-2.5-pro"],
+          }}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />,
+      ),
+    );
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute("aria-label")).toBe("Add agy");
+    const titleWarnings = warnSpy.mock.calls.filter((args) =>
+      String(args[0] ?? "").includes("aria-label"),
+    );
+    expect(titleWarnings).toHaveLength(0);
+    warnSpy.mockRestore();
+
+    const buttons = Array.from(document.querySelectorAll("button"));
+    const genaiBtn = buttons.find((b) =>
+      b.textContent?.includes(i18n.t("settings.cliWireProtocolGenai")),
+    )!;
+    const openaiBtn = buttons.find((b) =>
+      b.textContent?.includes(i18n.t("settings.cliWireProtocolOpenai")),
+    )!;
+    expect(genaiBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(openaiBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(document.body.textContent).toContain(
+      i18n.t("settings.cliSavedModelsCount", { count: 1 }),
+    );
+
+    await act(async () => openaiBtn.click());
+    expect(genaiBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(openaiBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const confirmBtn = buttons.find((b) => b.textContent?.trim() === i18n.t("common.confirm"))!;
+    await act(async () => confirmBtn.click());
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      wireProtocol: "openai",
+      models: [],
+    });
+  });
+
+  it("disables confirm while fetching models and renders http_fallback warning", async () => {
+    const pending = Promise.withResolvers<{
+      models: string[];
+      endpoint: string;
+      source?: "cli" | "http_fallback";
+    }>();
+    vi.mocked(ipc.fetchProviderModels).mockReturnValueOnce(pending.promise);
+
+    await act(async () =>
+      root!.render(
+        <ProviderDialog
+          engine="agy"
+          title="Add agy"
+          initial={{
+            name: "GW",
+            remark: "",
+            baseUrl: "https://gw.example",
+            apiKey: "sk-1",
+            model: "",
+            settingsJson: "",
+            configToml: "",
+            authJson: "",
+            wireProtocol: "genai",
+            models: [],
+          }}
+          onSubmit={vi.fn()}
+          onCancel={() => {}}
+        />,
+      ),
+    );
+
+    const findButton = (text: string) =>
+      Array.from(document.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === text,
+      )!;
+    const fetchBtn = findButton(i18n.t("settings.cliFetchModels"));
+    const confirmBtn = findButton(i18n.t("common.confirm"));
+    expect(confirmBtn.disabled).toBe(false);
+
+    await act(async () => fetchBtn.click());
+    expect(confirmBtn.disabled).toBe(true);
+
+    await act(async () => {
+      pending.resolve({
+        models: ["gemini-2.5-pro"],
+        endpoint: "https://gw.example/v1beta/models",
+        source: "http_fallback",
+      });
+    });
+    expect(confirmBtn.disabled).toBe(false);
+    expect(document.body.textContent).toContain(
+      i18n.t("settings.cliFetchModelsHttpFallback"),
+    );
   });
 });

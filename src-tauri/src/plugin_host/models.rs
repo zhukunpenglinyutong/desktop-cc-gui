@@ -122,6 +122,7 @@ async fn provider_model_sources(
         let mut provider_models = probe
             .configured_model
             .into_iter()
+            .chain(probe.saved_models)
             .map(|id| configured_model(id, provider_id.clone()))
             .collect::<Vec<_>>();
         let mut detail = None;
@@ -130,6 +131,8 @@ async fn provider_model_sources(
                 match crate::provider_models::fetch_provider_models_inner(
                     base_url,
                     probe.api_key.unwrap_or_default(),
+                    Some(engine_id.to_string()),
+                    probe.wire_protocol.clone(),
                 )
                 .await
                 {
@@ -254,6 +257,7 @@ pub(super) async fn catalog(
             state.clone(),
             engine_id.clone(),
             workspace.clone(),
+            None,
             None,
         )
         .await;

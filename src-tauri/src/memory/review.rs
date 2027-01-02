@@ -296,7 +296,7 @@ impl Drop for InFlight {
 /// 一次渠道调用需要的全部字段（已从 provider JSON / env 映射解析出来）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Wire {
-    /// `anthropic` | `openai` | `openai-responses`
+    /// `anthropic` | `openai` | `openai-responses` | `genai`
     pub kind: &'static str,
     pub base_url: String,
     pub api_key: String,
@@ -333,33 +333,60 @@ pub(crate) fn resolve_wire(
 
     let kind = if engine == "claude" {
         "anthropic"
+    } else if engine == "agy" {
+        if crate::provider_files::agy_wire_protocol(provider) == Some("openai") {
+            "openai"
+        } else {
+            "genai"
+        }
     } else if responses {
         "openai-responses"
     } else {
         "openai"
     };
-    let base_url = pick(&[
-        "ANTHROPIC_BASE_URL",
-        "OPENAI_BASE_URL",
-        "KIMI_BASE_URL",
-        "XAI_API_BASE_URL",
-        "baseUrl",
-    ])
+    let base_url = if engine == "agy" {
+        // Use agy's own effective gateway env so residual keys from another
+        // engine (e.g. OPENAI_BASE_URL) in the same record never split review
+        // away from the gateway that chat actually uses.
+        from_env("AGY_LLM_GATEWAY_URL")
+    } else {
+        pick(&[
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "KIMI_BASE_URL",
+            "XAI_API_BASE_URL",
+            "baseUrl",
+        ])
+    }
     .ok_or_else(|| "channel has no base URL".to_string())?;
-    let api_key = pick(&[
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "KIMI_API_KEY",
-        "XAI_API_KEY",
-        "apiKey",
-    ])
+    let api_key = if engine == "agy" {
+        from_env("AGY_LLM_GATEWAY_API_KEY")
+    } else {
+        pick(&[
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "KIMI_API_KEY",
+            "XAI_API_KEY",
+            "apiKey",
+        ])
+    }
     .ok_or_else(|| "channel has no API key".to_string())?;
     // Claude 渠道的会话模型常是别名（opus/sonnet/…），直接拿它发 HTTP 会被
     // 渠道当成未知模型；复用 spawn 的解析（槽位映射 + `[1m]` 去掉——那是 CLI
     // 的 beta 约定，不是模型 id）。
     // "default" 是界面上的「渠道默认」，不是模型 id。
     let session_model = non_empty(session_model).filter(|model| model != "default");
+    let first_agy_saved_model = || {
+        provider
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|items| items.iter().find_map(|item| non_empty(item.as_str())))
+            .or_else(|| {
+                from_env("AGY_LLM_GATEWAY_EXTRA_MODELS")
+                    .and_then(|raw| raw.split(',').find_map(|item| non_empty(Some(item))))
+            })
+    };
     let model = if engine == "claude" {
         crate::engine::resolve_claude_channel_model(
             session_model.as_deref(),
@@ -369,6 +396,10 @@ pub(crate) fn resolve_wire(
         .or_else(|| from_env("ANTHROPIC_DEFAULT_SONNET_MODEL"))
         .or_else(|| from_env("ANTHROPIC_DEFAULT_HAIKU_MODEL"))
         .or_else(|| from_json("model"))
+    } else if engine == "agy" {
+        session_model
+            .or_else(|| from_json("model"))
+            .or_else(first_agy_saved_model)
     } else {
         session_model
             .or_else(|| from_json("model"))
@@ -390,19 +421,34 @@ pub(crate) fn resolve_wire(
 /// 请求）；没带版本段的两种拼法都试。
 fn request_urls(wire: &Wire) -> Vec<String> {
     let base = wire.base_url.trim().trim_end_matches('/').to_string();
-    let versioned = base
-        .rsplit('/')
-        .next()
-        .is_some_and(|segment| {
-            segment.len() > 1
-                && segment.starts_with('v')
-                && segment[1..].chars().all(|c| c.is_ascii_digit())
-        });
     fn push_unique(urls: &mut Vec<String>, url: String) {
         if !urls.contains(&url) {
             urls.push(url);
         }
     }
+    if wire.kind == "genai" {
+        let normalized =
+            crate::provider_files::normalize_agy_gateway_url(&base, Some("genai"));
+        let model = wire
+            .model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(wire.model.trim());
+        let suffix = format!("/models/{model}:generateContent");
+        let mut urls: Vec<String> = Vec::new();
+        if normalized.to_ascii_lowercase().ends_with("/v1beta") {
+            push_unique(&mut urls, format!("{normalized}{suffix}"));
+        } else {
+            push_unique(&mut urls, format!("{normalized}/v1beta{suffix}"));
+            push_unique(&mut urls, format!("{normalized}{suffix}"));
+        }
+        return urls;
+    }
+    let versioned = base.rsplit('/').next().is_some_and(|segment| {
+        segment.len() > 1
+            && segment.starts_with('v')
+            && segment[1..].chars().all(|c| c.is_ascii_digit())
+    });
     let suffix = match wire.kind {
         "anthropic" => "/messages",
         "openai-responses" => "/responses",
@@ -434,6 +480,13 @@ fn request_body(wire: &Wire, prompt: &str) -> Value {
             "model": wire.model,
             "max_output_tokens": MAX_REPLY_TOKENS,
             "input": prompt,
+        }),
+        "genai" => json!({
+            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+            "generationConfig": {
+                "temperature": 0,
+                "maxOutputTokens": MAX_REPLY_TOKENS,
+            },
         }),
         _ => json!({
             "model": wire.model,
@@ -471,6 +524,18 @@ fn reply_text(wire: &Wire, body: &Value) -> Option<String> {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                         out.push_str(text);
                     }
+                }
+            }
+            (!out.trim().is_empty()).then_some(out)
+        }
+        "genai" => {
+            let mut out = String::new();
+            for part in body.pointer("/candidates/0/content/parts")?.as_array()? {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
                 }
             }
             (!out.trim().is_empty()).then_some(out)
@@ -515,6 +580,10 @@ async fn call_channel(wire: &Wire, prompt: &str) -> Result<String, String> {
                 .header("x-api-key", wire.api_key.as_str())
                 .header("anthropic-version", "2023-06-01")
                 .header("authorization", format!("Bearer {}", wire.api_key));
+        } else if wire.kind == "genai" {
+            request = request
+                .header("x-goog-api-key", wire.api_key.as_str())
+                .header("authorization", format!("Bearer {}", wire.api_key));
         } else {
             request = request.header("authorization", format!("Bearer {}", wire.api_key));
         }
@@ -528,8 +597,18 @@ async fn call_channel(wire: &Wire, prompt: &str) -> Result<String, String> {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            last_error = Some(format!("{url}: {}", error_excerpt(status.as_u16(), &body)));
-            continue;
+            let err = format!("{url}: {}", error_excerpt(status.as_u16(), &body));
+            // Only try fallback candidate paths when the server explicitly
+            // reports a path/method mismatch (404/405). Auth/rate-limit/server
+            // errors (401/403/400/429/5xx) must be preserved instead of being
+            // masked by a 404 on a fallback path.
+            if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                last_error = Some(err);
+                continue;
+            }
+            return Err(err);
         }
         let Ok(value) = serde_json::from_str::<Value>(&body) else {
             last_error = Some(format!("{url}: reply was not JSON"));

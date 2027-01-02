@@ -86,7 +86,17 @@ struct LaunchChannel {
 }
 
 impl LaunchChannel {
-    fn resolve(engine: &str, provider_id: Option<&str>) -> Result<Self, String> {
+    fn resolve(engine: &str, provider_id: Option<&str>, wsl: bool) -> Result<Self, String> {
+        // Remote (WSL) launches without an explicit provider id must not
+        // inherit a local agy gateway channel (and its local API key): the
+        // distro CLI owns its own configuration unless the user explicitly
+        // picked a channel for this session.
+        if wsl && engine == "agy" && provider_id.is_none() {
+            return Ok(Self {
+                provider: None,
+                env: HashMap::new(),
+            });
+        }
         let provider = crate::config::resolve_provider(engine, provider_id)?;
         let channel_env = provider
             .as_ref()
@@ -130,6 +140,7 @@ impl LaunchChannel {
                 codex::apply_channel(&mut built.command, provider, channel_env, req)
             }
             ("grok", Some(provider)) => grok::isolate_channel(built, provider, req),
+            ("agy", Some(_)) => agy::apply_channel(&mut built.command, channel_env, req),
             _ => Ok(()),
         }
     }
@@ -248,7 +259,7 @@ pub(super) fn prepare_launch(
     )?;
     let provider_id = provider_id.filter(|s| !s.trim().is_empty());
 
-    let channel = LaunchChannel::resolve(engine, provider_id.as_deref())?;
+    let channel = LaunchChannel::resolve(engine, provider_id.as_deref(), wsl)?;
     let settings = crate::settings::read_settings().unwrap_or_default();
     let model = model
         .filter(|m| !m.trim().is_empty())
@@ -256,6 +267,13 @@ pub(super) fn prepare_launch(
         .filter(|m| !m.trim().is_empty());
     let model = if engine == "claude" {
         claude_channel::resolve_model(model.as_deref(), channel.provider.as_ref(), &channel.env)
+    } else if engine == "agy" {
+        model.or_else(|| {
+            channel
+                .provider
+                .as_ref()
+                .and_then(crate::provider_files::agy_channel_model)
+        })
     } else {
         model
     };
@@ -263,6 +281,11 @@ pub(super) fn prepare_launch(
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
         .filter(|e| !e.trim().is_empty());
+    let effort = if engine == "agy" && channel.env.contains_key("AGY_LLM_GATEWAY_URL") {
+        effort.filter(|_| agy::supports_gateway_effort(model.as_deref()))
+    } else {
+        effort
+    };
     let mut req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 /// Catalog probe budget; with extension boot skipped the call lands in ~1s,
 /// this is pure slow-machine headroom.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -37,10 +39,41 @@ pub(super) async fn run_probe_with_budget(
     probe: &str,
     budget: std::time::Duration,
 ) -> Result<String, ProbeError> {
+    run_probe_with_env_budget(bin, args, probe, &[], None, budget).await
+}
+
+pub(in crate::engine) async fn run_probe_with_env(
+    bin: &str,
+    args: &[&str],
+    probe: &str,
+    remove_env: &[&str],
+    set_env: Option<&HashMap<String, String>>,
+) -> Result<String, String> {
+    run_probe_with_env_budget(bin, args, probe, remove_env, set_env, PROBE_TIMEOUT)
+        .await
+        .map_err(ProbeError::into_message)
+}
+
+pub(in crate::engine) async fn run_probe_with_env_budget(
+    bin: &str,
+    args: &[&str],
+    probe: &str,
+    remove_env: &[&str],
+    set_env: Option<&HashMap<String, String>>,
+    budget: std::time::Duration,
+) -> Result<String, ProbeError> {
     use tokio::io::AsyncReadExt;
     let mut cmd = crate::engine::command_for_binary(bin);
     for arg in args {
         cmd.arg(arg);
+    }
+    for key in remove_env {
+        cmd.env_remove(key);
+    }
+    if let Some(env) = set_env {
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
