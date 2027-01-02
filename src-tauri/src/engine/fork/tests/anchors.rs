@@ -70,6 +70,7 @@ fn codex_anchoring_the_second_user_message_of_a_turn_still_cuts_that_turn() {
         user_text_sha256: text_sha256_hex("第一轮追问"),
         seq_hint: Some(2),
         tail_occurrence: None,
+        ..Default::default()
     };
     // 轮 1 的 `task_complete` 在第 4 行（含端点）⇒ 切点 5。
     // 把消息序号当轮号会算成"轮 2"，落到第 7 行的 `task_complete` ⇒ 8（多带一轮）。
@@ -125,6 +126,7 @@ fn codex_cut_lands_between_complete_turns() {
             effort: None,
             duration_ms: None,
             images: Vec::new(),
+            ..Default::default()
         },
         crate::history::Message {
             seq: 2,
@@ -142,6 +144,7 @@ fn codex_cut_lands_between_complete_turns() {
             effort: None,
             duration_ms: None,
             images: Vec::new(),
+            ..Default::default()
         },
     ];
 
@@ -150,6 +153,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("第二轮提问"),
         seq_hint: Some(2),
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()),
@@ -162,6 +166,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("第一轮提问"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()),
@@ -173,6 +178,7 @@ fn codex_cut_lands_between_complete_turns() {
         user_text_sha256: text_sha256_hex("不存在的提问"),
         seq_hint: None,
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()),
@@ -212,11 +218,13 @@ fn codex_cut_never_lands_inside_a_turn() {
         effort: None,
         duration_ms: None,
         images: Vec::new(),
+        ..Default::default()
     }];
     let anchor = ForkAnchor {
         user_text_sha256: text_sha256_hex("唯一一轮"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count_codex(&path, &anchor, &parsed, &std::collections::HashSet::new()),
@@ -240,6 +248,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        ..Default::default()
     };
 
     // 极值不 panic，且按真实距离选：最近的那条。
@@ -254,6 +263,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex(text).to_ascii_uppercase(),
         seq_hint: Some(3),
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(anchor_hit_index(&parsed, &upper), Some(1));
     // 文本对不上：None（调用方据此明确报错，绝不退化成"从末尾分叉"）。
@@ -261,6 +271,7 @@ fn anchor_locating_survives_extreme_seq_hints() {
         user_text_sha256: text_sha256_hex("转录本里没有这句话"),
         seq_hint: Some(i64::MIN),
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(anchor_hit_index(&parsed, &missing), None);
 }
@@ -291,6 +302,7 @@ fn seq_hint_drift_is_what_decides_whether_the_earlier_duplicate_wins() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: Some(hint),
         tail_occurrence: None,
+        ..Default::default()
     };
 
     // —— 点较晚那条（P2=30）——
@@ -326,6 +338,7 @@ fn tail_occurrence_pins_the_exact_duplicate_regardless_of_seq_drift() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: tail,
+        ..Default::default()
     };
 
     // 从尾部数：0=最后、1=中间、2=第一条。**即使 hint 已经被漂移推到后一条附近**，

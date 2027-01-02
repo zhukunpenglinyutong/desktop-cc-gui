@@ -39,7 +39,7 @@ pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
 pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
 pub(super) use opencode::export_opencode_session;
 use opencode::{parse_opencode_session, scan_opencode_summary};
-use pi::extract_pi_family_line;
+use pi::{collect_pi_context_edits, extract_pi_family_line, extract_pi_family_line_with_edits};
 use qoder::extract_qoder_line;
 use summary::ScanAcc;
 
@@ -79,6 +79,25 @@ fn text_only_mode(engine: &str) -> ImageMode {
     }
 }
 
+/// Parse an in-memory Pi transcript snapshot with `context_edit` projection
+/// and `entry_id` preservation so fork planning and export share one snapshot.
+pub(crate) fn parse_pi_bytes(
+    bytes: &[u8],
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let edits = collect_pi_context_edits(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("read pi snapshot: {e}"))?;
+    let extract: LineExtractor<'_> = Box::new(move |value| {
+        extract_pi_family_line_with_edits("pi", value, ImageMode::Collect, &edits)
+    });
+    try_collect_session(
+        std::io::Cursor::new(bytes),
+        &extract,
+        accepted_internal_frames,
+    )
+    .map_err(|e| format!("parse pi snapshot: {e}"))
+}
+
 fn parse_with_images(
     engine: &str,
     path: &Path,
@@ -97,6 +116,16 @@ fn parse_with_images(
     let _guard = (engine == "codex")
         .then(|| super::codex_image_budget::read_guard(path))
         .transpose()?;
+    if engine == "pi" {
+        let edits = collect_pi_context_edits(open_line_reader("pi", path)?)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let reader = open_line_reader("pi", path)?;
+        let extract: LineExtractor<'_> = Box::new(move |value| {
+            extract_pi_family_line_with_edits("pi", value, mode, &edits)
+        });
+        return try_collect_session(reader, &extract, accepted_internal_frames)
+            .map_err(|e| format!("read {}: {e}", path.display()));
+    }
     let reader = open_line_reader(engine, path)?;
     try_collect_session(
         reader,
@@ -136,10 +165,22 @@ pub fn scan_summary_file(
     let _guard = (engine == "codex")
         .then(|| super::codex_image_budget::read_guard(path))
         .transpose()?;
+    let pi_edits = if engine == "pi" {
+        collect_pi_context_edits(open_line_reader("pi", path)?)
+            .map_err(|e| format!("read {}: {e}", path.display()))?
+    } else {
+        std::collections::HashMap::new()
+    };
     let reader = open_line_reader(engine, path)?;
     let mut acc = ScanAcc::default();
     let native_title = std::cell::RefCell::new(None);
-    let extract = extractor_for(engine, ImageMode::SkipDataUrls);
+    let extract: LineExtractor<'_> = if engine == "pi" {
+        Box::new(move |value| {
+            extract_pi_family_line_with_edits("pi", value, ImageMode::SkipDataUrls, &pi_edits)
+        })
+    } else {
+        extractor_for(engine, ImageMode::SkipDataUrls)
+    };
     let observing: LineExtractor<'_> = Box::new(|value| {
         if engine == "claude" {
             if let Some(title) = super::claude_sessions::title_record(value, path) {
@@ -414,6 +455,9 @@ struct LineRow {
     duration_ms: Option<i64>,
     images: Vec<String>,
     images_omitted: bool,
+    entry_id: Option<String>,
+    context_omitted: bool,
+    context_edited: bool,
 }
 
 impl LineRow {

@@ -19,7 +19,7 @@ pub use extract::{
 
 // `user_row_lines` 只服务于分叉切点（`engine::fork`），不该出现在对外面上，
 // 所以按 crate 可见性单独再导出，而不是并进上面的 `pub use`。
-pub(crate) use extract::{codex_fork_lines, user_row_lines};
+pub(crate) use extract::{codex_fork_lines, parse_pi_bytes, user_row_lines};
 
 // `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
 // **同一条**解码路径（多帧 zstd），不能自己再包一层。
@@ -73,6 +73,18 @@ pub struct Message {
     /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// Native transcript entry id (e.g. Pi JSONL `entry.id`), used to anchor
+    /// forks directly to the clicked record instead of guessing from text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    /// True when Pi's `context_edit` removed this entry from model context
+    /// (`replacement: null`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_omitted: bool,
+    /// True when Pi's `context_edit` replaced this entry's content for model
+    /// context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_edited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

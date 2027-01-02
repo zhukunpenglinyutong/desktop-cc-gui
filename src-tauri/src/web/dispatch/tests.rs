@@ -227,6 +227,7 @@ fn export_filters_before_transport_and_counts_unicode_tool_truncation() {
         effort: None,
         duration_ms: None,
         images: vec![],
+        ..Default::default()
     };
     let mut thinking = tool.clone();
     thinking.role = "thinking".into();
@@ -309,6 +310,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
         effort: None,
         duration_ms: None,
         images: vec![],
+        ..Default::default()
     };
     let visible = export_payload(vec![tool], &serde_json::json!({"includeTools":true})).unwrap();
     let truncated = visible[0]["args"].as_str().unwrap();
@@ -379,6 +381,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
         effort: None,
         duration_ms: None,
         images: vec![],
+        ..Default::default()
     };
     let near_out =
         export_payload(vec![near_tool], &serde_json::json!({"includeTools":true})).unwrap();

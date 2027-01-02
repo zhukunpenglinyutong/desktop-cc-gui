@@ -704,6 +704,16 @@ export function chatMessages(text: Localize) {
       "This turn has images but no text, so it cannot be forked yet",
       "이 턴에는 이미지만 있고 텍스트가 없어 대화 분기를 지원하지 않습니다",
     ),
+    contextOmitted: text(
+      "已移出上下文",
+      "Removed from context",
+      "컨텍스트에서 제외됨",
+    ),
+    contextEdited: text(
+      "上下文已编辑",
+      "Context edited",
+      "컨텍스트 수정됨",
+    ),
     copied: text("已复制", "Copied", "복사됨"),
     searchPlaceholder: text("搜索对话内容", "Search conversation", "대화 검색"),
     grantTitle: text("需要目录访问权限", "Directory access required", "디렉터리 접근 권한 필요"),

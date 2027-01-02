@@ -2,6 +2,223 @@ use super::{
     content_text, flush_text, image_field, images::pi_image_part, text_of_parts, ts_string,
     type_str, ImageMode, LineRow, LineRows, RowImages, Value, COMPACT_SUMMARY_ROLE,
 };
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
+
+/// Collect the latest effective `context_edit` per target entry id along the
+/// active branch of a Pi transcript (falling back to append order when tree
+/// links are absent). Files containing no `"context_edit"` token skip JSON
+/// parsing completely.
+pub(super) fn collect_pi_context_edits(
+    mut reader: impl BufRead,
+) -> std::io::Result<HashMap<String, Option<Value>>> {
+    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+    let mut saw_edit_token = false;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if !saw_edit_token
+            && buf
+                .windows(b"\"context_edit\"".len())
+                .any(|w| w == b"\"context_edit\"")
+        {
+            saw_edit_token = true;
+        }
+        raw_lines.push(buf.clone());
+    }
+    if !saw_edit_token {
+        return Ok(HashMap::new());
+    }
+
+    struct EntryNode {
+        id: Option<String>,
+        parent_id: Option<String>,
+        edit: Option<(String, Option<Value>)>,
+    }
+
+    let mut nodes: Vec<EntryNode> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut leaf_pos: Option<usize> = None;
+
+    for raw in raw_lines {
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || !trimmed.contains("\"type\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str);
+        if kind == Some("session") {
+            continue;
+        }
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let parent_id = value
+            .get("parentId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let edit = if kind == Some("context_edit") {
+            value
+                .get("targetId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|target| {
+                    let replacement = match value.get("replacement") {
+                        Some(Value::Null) | None => None,
+                        Some(other) => Some(other.clone()),
+                    };
+                    (target.to_string(), replacement)
+                })
+        } else {
+            None
+        };
+        let pos = nodes.len();
+        if let Some(entry_id) = &id {
+            by_id.insert(entry_id.clone(), pos);
+            leaf_pos = Some(pos);
+        }
+        nodes.push(EntryNode {
+            id,
+            parent_id,
+            edit,
+        });
+    }
+
+    let mut edits = HashMap::new();
+    if let Some(start) = leaf_pos {
+        let mut active_path = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur = Some(start);
+        while let Some(pos) = cur {
+            let node = &nodes[pos];
+            let Some(id) = node.id.as_deref() else {
+                break;
+            };
+            if !visited.insert(id) {
+                break;
+            }
+            active_path.push(pos);
+            cur = node
+                .parent_id
+                .as_deref()
+                .and_then(|parent| by_id.get(parent).copied());
+        }
+        active_path.reverse();
+        for pos in active_path {
+            if let Some((target, replacement)) = nodes[pos].edit.clone() {
+                edits.insert(target, replacement);
+            }
+        }
+        return Ok(edits);
+    }
+
+    for node in nodes {
+        if let Some((target, replacement)) = node.edit {
+            edits.insert(target, replacement);
+        }
+    }
+    Ok(edits)
+}
+
+/// Apply Pi's `context_edit` projection to one entry, mirroring Pi's
+/// `projectContextEntry` (normalizing string replacements for assistant and
+/// toolResult roles into a single text content block).
+fn project_pi_entry<'a>(
+    value: &'a Value,
+    edits: &HashMap<String, Option<Value>>,
+) -> (Cow<'a, Value>, bool, bool) {
+    let Some(entry_id) = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return (Cow::Borrowed(value), false, false);
+    };
+    let Some(edit) = edits.get(entry_id) else {
+        return (Cow::Borrowed(value), false, false);
+    };
+    let Some(replacement) = edit else {
+        // `replacement: null` omits the entry from model context; keep the raw
+        // text in the timeline with `context_omitted = true` so the user can
+        // see what is no longer sent to the model.
+        return (Cow::Borrowed(value), false, true);
+    };
+    let Some(new_content) = replacement.get("content") else {
+        return (Cow::Borrowed(value), false, false);
+    };
+    if value.get("type").and_then(Value::as_str) == Some("message") {
+        let role = value
+            .get("message")
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(role, "user" | "assistant" | "toolResult" | "custom") {
+            let mut cloned = value.clone();
+            let normalized = if matches!(role, "assistant" | "toolResult") && new_content.is_string()
+            {
+                serde_json::json!([{ "type": "text", "text": new_content }])
+            } else {
+                new_content.clone()
+            };
+            if let Some(message) = cloned.get_mut("message").and_then(Value::as_object_mut) {
+                message.insert("content".to_string(), normalized);
+                return (Cow::Owned(cloned), true, false);
+            }
+        }
+    } else if value.get("type").and_then(Value::as_str) == Some("custom_message") {
+        let mut cloned = value.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert("content".to_string(), new_content.clone());
+            return (Cow::Owned(cloned), true, false);
+        }
+    }
+    (Cow::Borrowed(value), false, false)
+}
+
+/// Pi-aware entry extractor: applies `context_edit` projections and preserves
+/// `entry.id` on extracted rows for exact fork anchoring.
+pub(super) fn extract_pi_family_line_with_edits(
+    engine: &str,
+    value: &Value,
+    images: ImageMode,
+    edits: &HashMap<String, Option<Value>>,
+) -> LineRows {
+    let entry_id = if engine == "pi" {
+        value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let (projected, context_edited, context_omitted) = if engine == "pi" && !edits.is_empty() {
+        project_pi_entry(value, edits)
+    } else {
+        (Cow::Borrowed(value), false, false)
+    };
+    let mut rows = extract_pi_family_line(engine, projected.as_ref(), images);
+    if engine == "pi" {
+        for row in &mut rows {
+            row.entry_id = entry_id.clone();
+            row.context_edited = context_edited;
+            row.context_omitted = context_omitted;
+        }
+    }
+    rows
+}
 
 /// Match the same state vocabulary as the frontend's `agentState`, while
 /// accepting the duration/exit annotations and merge prefix in task summaries.

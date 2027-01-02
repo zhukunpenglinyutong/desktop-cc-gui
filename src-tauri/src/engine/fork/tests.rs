@@ -6,6 +6,7 @@ mod anchors;
 mod claude;
 mod lineage;
 mod naming;
+mod pi;
 mod rollout;
 mod transaction;
 
@@ -105,6 +106,7 @@ fn user_message(seq: i64, text: &str) -> crate::history::Message {
         effort: None,
         duration_ms: None,
         images: Vec::new(),
+        ..Default::default()
     }
 }
 

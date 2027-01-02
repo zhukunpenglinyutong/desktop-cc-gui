@@ -28,10 +28,12 @@ use crate::history::reader::{MAX_RECORDED_FRAMES_PER_SESSION, MAX_RECORDED_FRAME
 mod anchor;
 mod codex_channel;
 mod landing;
+mod pi;
 mod title;
 
 use anchor::*;
 use landing::*;
+use pi::*;
 use title::*;
 
 // anchor_turn 要给同层的 fork_dsh 用，按 crate 可见性单独再导出。
@@ -185,7 +187,12 @@ fn remove_written_file(written: &Path) {
 ///
 /// 前端 `src/features/chat/fork.ts` 的 `FORK_ENGINES` 是这张表的镜像，加引擎时
 /// 两处一起改（前端没有别的办法知道后端收了哪些引擎）。
-const FORK_SUPPORT: &[ForkSupport] = &[CLAUDE_FORK, CODEX_FORK, super::fork_dsh::DSH_FORK];
+const FORK_SUPPORT: &[ForkSupport] = &[
+    CLAUDE_FORK,
+    CODEX_FORK,
+    PI_FORK,
+    super::fork_dsh::DSH_FORK,
+];
 
 /// 按引擎 id 查能力表。两行数据线性查，不为此引入 map。
 pub(crate) fn fork_support(engine: &str) -> Option<&'static ForkSupport> {
@@ -225,6 +232,23 @@ const CODEX_FORK: ForkSupport = ForkSupport {
     target_id: new_bare_uuid,
     keep_count: fork_keep_count_codex,
     copy_prefix: codex_copy_prefix,
+    derive_landing: None,
+    cleanup: remove_written_file,
+};
+
+/// Pi：明文 JSONL 会话日志，落在源会话同目录 `<UTC 时间戳>_<新id>.jsonl`。
+///
+/// - 来源 id：Pi 的 `assertValidSessionId` 允许字母/数字起止的 `[A-Za-z0-9._-]`
+///   （支持原生 UUIDv7 及 `--session-id` 自定义 id，含 `.jsonl` / `.JSONL` 后缀）；
+///   分支新 id 恒为裸 UUIDv4。
+/// - 切点与导出：见 `pi.rs`（基于单次受限内存快照完成头身份核对、回答定位、
+///   树完整性与工具配对校验、活跃链/书签/`context_edit` 导出，并追加 `session_info`）。
+const PI_FORK: ForkSupport = ForkSupport {
+    engine: "pi",
+    source_id_ok: pi_source_id_ok,
+    target_id: new_bare_uuid,
+    keep_count: fork_keep_count_pi,
+    copy_prefix: pi_copy_prefix,
     derive_landing: None,
     cleanup: remove_written_file,
 };
@@ -361,6 +385,26 @@ pub(crate) fn fork_session_blocking(
     // 白名单**最先**查：能力表不认的引擎，连"会话是否存在"都不该答（否则用户拿到
     // `session not found`，而会话明明就在侧栏里），更不该先去做体积检查。
     ensure_fork_supported(engine)?;
+    // Pi 走单次有上限内存快照：在同一份快照上完成源头 id/cwd 核对、回答定位、
+    // 树完整性与工具配对校验、活跃链/书签/标题构建并一次性落盘，避免定位与复制
+    // 之间源文件被追加、截短或替换。
+    if engine == "pi" {
+        let prepared = prepare_pi_fork(db, session_id, at)?;
+        let branch_title = next_fork_title(db, engine, &prepared.plan.source_title)?;
+        let (mut plan, written) = prepared.write_with_title(&branch_title)?;
+        let _written_guard = WrittenGuard::new(engine, &written);
+        register_fork_or_rollback(
+            db,
+            engine,
+            &plan.source_session_id,
+            &plan.target_session_id,
+            &written,
+            &branch_title,
+            None,
+            &mut plan.degraded,
+        )?;
+        return Ok(plan);
+    }
     // 体积护栏必须**先于任何解析**：`resolve_fork_plan` 会为了定位分叉点把源
     // 转录本整份解析一遍，`materialize_trimmed_fork` 里再查就晚了——几百 MB 的
     // 文件已经被读进来解析过了。放在最前面，超限直接拒绝，一个字节都不读。
@@ -427,7 +471,7 @@ pub(crate) fn resolve_fork_plan(
     // 来源 id 的形状由引擎自己定（`ForkSupport::source_id_ok`）：Claude 的
     // `--resume` 只收 UUID，dsh 的规范 id 是 `session-<uuid>`，混用一条判据会挡掉一半。
     if !(support.source_id_ok)(session_id) {
-        return Err(format!("会话 id 不是合法 UUID: {session_id}"));
+        return Err(format!("会话 id 格式不合法: {session_id}"));
     }
     if let Some(anchor) = at {
         // 锚点必须是 64 位十六进制 SHA-256；形状不对就是调用方构造有误，
@@ -441,6 +485,11 @@ pub(crate) fn resolve_fork_plan(
                 .all(|b| b.is_ascii_hexdigit())
         {
             return Err("分叉点锚点不是合法的 SHA-256".into());
+        }
+        if let Some(hash) = anchor.assistant_text_sha256.as_deref() {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("所选回答摘要不是合法的 SHA-256".into());
+            }
         }
     }
     // 源会话必须真实登记过：它的 file_path 决定分叉落地的位置（Claude 写在源文件

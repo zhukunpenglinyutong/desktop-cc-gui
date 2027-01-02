@@ -22,7 +22,7 @@ export function codexForkTarget(s: ChatStore, tab: ActiveSession) {
  *
  * 引擎白名单**只有这一份**（`FORK_ENGINES`），权威在后端的**能力表**
  * `src-tauri/src/engine/fork/mod.rs` 的 `FORK_SUPPORT`
- * （`&[CLAUDE_FORK, CODEX_FORK, DSH_FORK]`，由 `fork_support()` 查表）——加引擎时
+ * （`&[CLAUDE_FORK, CODEX_FORK, PI_FORK, DSH_FORK]`，由 `fork_support()` 查表）——加引擎时
  * 两处必须一起改。`fork.test.ts` 有一条测试直接读后端源码比对这两份清单，漏改会红。
  *
  * 为什么要在前端也拦一道：**远程会话**没有任何本地 `sessions` 行（后端那张表
@@ -38,7 +38,7 @@ export function codexForkTarget(s: ChatStore, tab: ActiveSession) {
  *  `ForkButton`）：能当锚点就有入口，不可用只置灰，不隐藏。 */
 export type ForkUnavailable = "remote" | "engine" | "image-only" | "live" | "busy";
 
-export const FORK_ENGINES: readonly string[] = ["claude", "codex", "dsh"];
+export const FORK_ENGINES: readonly string[] = ["claude", "codex", "dsh", "pi"];
 
 export function engineSupportsFork(engine: string): boolean {
   return FORK_ENGINES.includes(engine);

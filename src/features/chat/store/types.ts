@@ -2,6 +2,7 @@ import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import type {
   CodexForkChannel,
   EngineInfo,
+  ForkAnchor,
   PlanReview,
   PlanReviewDecision,
   SessionMeta,
@@ -181,7 +182,7 @@ export interface ChatStore {
     engine: string,
     sessionId: string,
     workspacePath: string,
-    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    anchor?: ForkAnchor | null,
     codexChannel?: CodexForkChannel,
   ) => Promise<void>;
   closeTab: (

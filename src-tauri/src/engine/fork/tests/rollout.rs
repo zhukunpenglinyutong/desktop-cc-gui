@@ -176,6 +176,7 @@ fn codex_channel_rejects_stale_targets_and_partial_or_unrelated_forks() {
         user_text_sha256: "0".repeat(64),
         seq_hint: None,
         tail_occurrence: None,
+        ..Default::default()
     };
     assert!(validate(&channel, "codex", Some(&anchor)).is_err());
     channel.model_provider = "old".into();

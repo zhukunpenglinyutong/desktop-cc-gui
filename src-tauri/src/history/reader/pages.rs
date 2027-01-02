@@ -89,6 +89,7 @@ pub(super) fn message_footprint(m: &Message) -> usize {
         + m.ts.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)
         + m.tool_call_id.as_deref().map(str::len).unwrap_or(0)
+        + m.entry_id.as_deref().map(str::len).unwrap_or(0)
         + m.model.as_deref().map(str::len).unwrap_or(0)
         + m.effort.as_deref().map(str::len).unwrap_or(0)
         + m.args.as_ref().map(value_footprint).unwrap_or(0)

@@ -44,6 +44,39 @@ describe("forkSession", () => {
     expect(s.actionError).toBeFalsy();
   });
 
+  it("forks a Pi session into a new active tab and keeps the source Pi tab", async () => {
+    const piSource = "01a262dc-8837-77b0-87d1-a8737ce2d44e";
+    const piTarget = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    vi.mocked(ipc.forkSession).mockResolvedValueOnce({
+      sourceSessionId: piSource,
+      sourceEngine: "pi",
+      targetSessionId: piTarget,
+      workspacePath: WS,
+      atTip: false,
+      keepRecords: 4,
+      sourceTitle: "Pi 会话",
+    });
+    useChatStore.setState({
+      openTabs: [{ engine: "pi", sessionId: piSource, workspacePath: WS }],
+      active: { engine: "pi", sessionId: piSource, workspacePath: WS },
+      activeEngine: "pi",
+      sessions: [
+        { engine: "pi", sessionId: piSource, workspacePath: WS, title: "Pi 会话" } as never,
+      ],
+      bySession: {},
+    });
+
+    const anchor = { userTextSha256: "a".repeat(64), seqHint: 1, tailOccurrence: 0 };
+    await useChatStore.getState().forkSession("pi", piSource, WS, anchor);
+
+    const s = useChatStore.getState();
+    expect(ipc.forkSession).toHaveBeenCalledWith("pi", piSource, anchor);
+    expect(s.openTabs).toHaveLength(2);
+    expect(s.openTabs.some((t) => t.engine === "pi" && t.sessionId === piSource)).toBe(true);
+    expect(s.active).toEqual({ engine: "pi", sessionId: piTarget, workspacePath: WS });
+    expect(s.actionError).toBeFalsy();
+  });
+
   it("opens the branch in the workspace the backend reports, not blindly the source's", async () => {
     // 后端可能把分支落在**另一个**工作区（Claude 按"源转录本所在目录"找文件）。
     // 这个字段一旦被前端忽略，页签会指向源会话的工作区，而转录本在别处——用户看到

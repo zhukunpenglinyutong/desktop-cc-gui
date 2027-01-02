@@ -723,6 +723,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
             effort: None,
             duration_ms: None,
             images: vec!["ccgui-image:abc.png".into(), "ccgui-image:def.png".into()],
+            ..Default::default()
         },
         crate::history::Message {
             seq: 2,
@@ -740,6 +741,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
             effort: None,
             duration_ms: None,
             images: vec![],
+            ..Default::default()
         },
         crate::history::Message {
             seq: 3,
@@ -757,6 +759,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
             effort: None,
             duration_ms: None,
             images: vec![],
+            ..Default::default()
         },
         crate::history::Message {
             seq: 4,
@@ -774,6 +777,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
             effort: None,
             duration_ms: None,
             images: vec![],
+            ..Default::default()
         },
     ];
     let args = json!({"includeTools": true, "includeThinking": false, "chunked": true});

@@ -10,11 +10,10 @@ use super::*;
 /// `claude_flush_text` 拆成多行（遇 thinking / tool_use 先把累积文本单独
 /// flush），前端存的那一段文本与后端那一行的文本**不保证全等**。而用户轮
 /// 没有这些块，一条 `user` 记录严格对应一行、文本全等。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkAnchor {
-    /// 该轮用户消息**原始存储文本**的 SHA-256 十六进制（store 里的
-    /// `message.text`，不是显示层 strip 过的文本）。
+    /// 该轮用户消息**原始存储文本**（归一化 trim 后）的 SHA-256 十六进制。
     pub user_text_sha256: String,
     /// 该轮用户消息的 seq；仅在文本命中多处时作就近消歧，不参与权威判定。
     ///
@@ -26,17 +25,22 @@ pub struct ForkAnchor {
     pub seq_hint: Option<i64>,
     /// 这条用户消息之后还有几条**文本完全相同**的用户消息（从尾部数的序号，0 =
     /// 就是最后一条）。
-    ///
-    /// 为什么它比 `seq_hint` 可靠：它只依赖「同文本出现的先后顺序」，与任何编号
-    /// 无关，因此不受两边 seq 数值漂移影响。而且前端的消息窗口**总是转录本的尾部**
-    /// （历史分页是往前插页，`load-earlier` 只会 prepend），所以「之后还有几条」
-    /// 在两侧一致——即使只加载了最近若干页也成立。
-    ///
-    /// 前提是界面已经反映了磁盘上的最新内容：同一会话若在界面刷新之前被别的客户端
-    /// （终端里的 CLI、另一个窗口）追加了**同文本**的消息，后端会多数出几条，选到
-    /// 更新的那一条，分支随之多带几轮。这是已知限制，不在这里猜测性地兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_occurrence: Option<u32>,
+    /// 前端窗口内与该轮用户消息归一化文本相同的总条数。磁盘上匹配条数少于此值时，
+    /// 说明界面上存在尚未落盘的新提问，不能用 `tail_occurrence` 倒数（否则会错选
+    /// 更早一轮），必须提示用户刷新后重试。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_text_count: Option<u32>,
+    /// 该轮用户消息在原生转录本中的记录 ID（如 Pi JSONL 的 `entry.id`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_entry_id: Option<String>,
+    /// 被点击助手回答在原生转录本中的记录 ID（如 Pi JSONL 的 `entry.id`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_entry_id: Option<String>,
+    /// 被点击助手回答文本的 SHA-256，用于无记录 ID 或核对内容是否变化时确认所选回答。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_text_sha256: Option<String>,
 }
 
 
@@ -66,13 +70,34 @@ pub fn text_sha256_hex(text: &str) -> String {
 /// 小写，不折就会以"未能在转录本中定位该轮消息"收场——把调用方的写法问题报成
 /// 转录本问题。
 pub(super) fn anchor_hit_index(parsed: &[crate::history::Message], anchor: &ForkAnchor) -> Option<usize> {
+    if let Some(entry_id) = anchor
+        .user_entry_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return parsed
+            .iter()
+            .position(|m| m.role == "user" && m.entry_id.as_deref() == Some(entry_id));
+    }
     let wanted = anchor.user_text_sha256.to_ascii_lowercase();
     let matches: Vec<usize> = parsed
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.role == "user" && text_sha256_hex(&m.text) == wanted)
+        .filter(|(_, m)| {
+            m.role == "user"
+                && (text_sha256_hex(m.text.trim()) == wanted || text_sha256_hex(&m.text) == wanted)
+        })
         .map(|(i, _)| i)
         .collect();
+    // 界面上已看到 N 条同文本提问，但磁盘只有 < N 条（例如最新一条刚发出尚未落盘）：
+    // 此时按 `tail_occurrence` 从磁盘尾部倒数必然错选更早一轮，必须拒绝并要求刷新重试。
+    if let Some(expected) = anchor.same_text_count {
+        if matches.len() < expected as usize {
+            log_anchor_drift(parsed, anchor, None, &matches);
+            return None;
+        }
+    }
     let hit = match matches.as_slice() {
         [] => None,
         [only] => Some(*only),
@@ -363,8 +388,7 @@ mod codex_cut_tests {
             crate::history::parse_session_file("codex", &source, &HashSet::new()).unwrap().messages;
         let anchor = ForkAnchor {
             user_text_sha256: text_sha256_hex(anchor_text),
-            seq_hint: None,
-            tail_occurrence: None,
+            ..Default::default()
         };
         let keep = fork_keep_count_codex(&source, &anchor, &parsed, &HashSet::new())
             .expect("应能定位到锚点轮");
@@ -411,8 +435,7 @@ mod codex_cut_tests {
         let parsed = crate::history::parse_session_file("codex", &source, &HashSet::new()).unwrap();
         let anchor = ForkAnchor {
             user_text_sha256: text_sha256_hex("Q1"),
-            seq_hint: None,
-            tail_occurrence: None,
+            ..Default::default()
         };
         let keep = fork_keep_count_codex(&source, &anchor, &parsed.messages, &HashSet::new()).unwrap();
         assert_eq!(keep, 4);
