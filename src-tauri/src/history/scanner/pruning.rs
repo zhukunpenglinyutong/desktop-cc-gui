@@ -168,9 +168,10 @@ fn prune_opencode_hidden_sessions(db: &crate::db::Db) -> Result<bool, String> {
         grouped
     };
     let mut dead: Vec<String> = Vec::new();
+    let deleted = crate::history::opencode_db::deleted_copies(db)?;
     for (db_path, session_ids) in grouped {
         // Unreadable db (missing/locked): leave every indexed row alone.
-        let Some(visible) = opencode_db_visible_sessions(&db_path, &session_ids) else {
+        let Some(visible) = opencode_db_visible_sessions(&db_path, &session_ids, &deleted) else {
             continue;
         };
         dead.extend(session_ids.into_iter().filter(|id| !visible.contains(id)));

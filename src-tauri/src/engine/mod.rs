@@ -42,6 +42,7 @@ pub mod omp_daemon;
 pub mod opencode;
 pub mod opencode_server;
 mod opencode_session;
+pub(crate) use opencode_session::{v2_tool_result, v2_usage};
 pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;

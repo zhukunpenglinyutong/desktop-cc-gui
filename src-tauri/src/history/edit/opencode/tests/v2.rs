@@ -100,3 +100,48 @@ fn opencode_v2_split_updates_removals_and_rollback() {
         0
     );
 }
+
+#[test]
+fn opencode_v2_locks_structural_fields_restores_null_and_releases_message_media() {
+    let scratch = Scratch::new();
+    let (path, conn) = fixture(&scratch);
+    split(&conn);
+    conn.execute_batch(r#"UPDATE session_v2 SET title=NULL;
+        UPDATE session_message SET data='{"time":{"created":20},"text":"before"}' WHERE id='msg_one';
+        UPDATE session_message SET data='{"content":[{"type":"text","text":"tail"}]}' WHERE id='msg_reply';
+        CREATE TABLE blob(hash TEXT PRIMARY KEY);
+        CREATE TABLE blob_ref(session_id TEXT,message_id TEXT,hash TEXT);
+        INSERT INTO blob VALUES('private'),('shared');
+        INSERT INTO blob_ref VALUES('ses_one','msg_one','private'),('ses_one','msg_one','shared'),('ses_other','msg_other','shared');"#).unwrap();
+    let (text, version) = read(&path, "ses_one").unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    let mut bad = doc.clone();
+    bad["messages"][0]["message"]["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("time");
+    assert!(write(&path, "ses_one", &bad.to_string(), &version).is_err());
+    assert!(!backup_files(&path)[0].exists());
+    assert_eq!(read(&path, "ses_one").unwrap().0, text);
+    doc["session"]["title"] = json!("title");
+    doc["messages"][1]["message"]["data"]["content"][0]["text"] = json!("edited");
+    let (_, next) = write(&path, "ses_one", &doc.to_string(), &version).unwrap();
+    let parsed =
+        crate::history::parse_session_file("opencode", &path, &Default::default()).unwrap();
+    assert_eq!(parsed.messages.last().unwrap().text, "lastedited");
+    let (_, restored) = write(&path, "ses_one", &text, &next).unwrap();
+    assert_eq!(read(&path, "ses_one").unwrap().0, text);
+    doc["messages"].as_array_mut().unwrap().remove(0);
+    write(&path, "ses_one", &doc.to_string(), &restored).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT group_concat(hash) FROM blob", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "shared"
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM blob_ref", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

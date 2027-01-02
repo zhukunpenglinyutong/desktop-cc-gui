@@ -571,8 +571,11 @@ pub(super) fn load_all_session_messages_blocking(
         if actual.as_deref() != Some(session_id) {
             return Err("export_source_mismatch".into());
         }
-        let mut messages =
-            crate::history::extract::export_opencode_session(&path, &accepted_frames)?;
+        let mut messages = crate::history::extract::export_opencode_in_workspace(
+            &path,
+            Some(Path::new(workspace)),
+            &accepted_frames,
+        )?;
         crate::history::images::externalize_messages(&mut messages);
         return Ok(messages);
     }

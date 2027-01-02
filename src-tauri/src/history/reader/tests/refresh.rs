@@ -413,3 +413,34 @@ fn opencode_v2_wal_refreshes_inline_history_and_never_reads_a_stale_v1_copy() {
     assert!(page().messages.is_empty());
     assert!(crate::history::extract::export_opencode_session(&path, &Default::default()).is_err());
 }
+
+#[test]
+fn opencode_v2_latest_page_includes_message_4097() {
+    let scratch = Scratch::new();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(r#"CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT);
+        INSERT INTO session_v2 VALUES('ses_long','/ws');
+        CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+        WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<4097)
+        INSERT INTO session_message SELECT 'msg_'||n,'ses_long','user',n,n,json_object('text','item '||n) FROM nums;"#).unwrap();
+    let path = crate::history::opencode_v2_db_session_path(&file, "ses_long");
+    let app = scratch.db();
+    register_history_source(&app, "opencode", "ses_long", &path);
+    let page =
+        load_session_page_blocking(&app, "opencode", "ses_long", Some(10), None, false).unwrap();
+    assert_eq!(page.messages.len(), 10);
+    assert_eq!(page.messages.first().unwrap().text, "item 4088");
+    assert_eq!(page.messages.last().unwrap().text, "item 4097");
+    assert_eq!(
+        load_all_session_messages_blocking(
+            &app,
+            "opencode",
+            "ses_long",
+            "/ws",
+            path.to_str().unwrap()
+        )
+        .unwrap_err(),
+        "export_opencode_limit"
+    );
+}

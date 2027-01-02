@@ -384,6 +384,13 @@ fn upsert_rows(
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     for row in rows {
+        if row.engine == "opencode" {
+            tx.execute(
+                "DELETE FROM fts_state WHERE engine='opencode' AND session_id=?1 AND EXISTS (
+                    SELECT 1 FROM sessions WHERE engine='opencode' AND session_id=?1 AND file_path<>?2)",
+                rusqlite::params![row.session_id,row.path_str],
+            ).map_err(|e|e.to_string())?;
+        }
         // Engines whose jsonl has no per-line timestamps would otherwise land
         // at updated_at=0 and fall off the sidebar's recent list. File mtime
         // is the fallback for every engine, not a grok-only special case.

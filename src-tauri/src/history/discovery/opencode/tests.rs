@@ -341,6 +341,7 @@ fn opencode_v2_discovers_and_reads_history_after_reopening_database() {
     let visible = opencode_db_visible_sessions(
         &db,
         &["ses_v1".into(), "ses_v2".into(), "ses_archived".into()],
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -383,4 +384,91 @@ fn opencode_v2_other_workspaces_do_not_consume_the_entire_scan_budget() {
     );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].session_id, "ses_target");
+}
+
+#[test]
+fn opencode_v2_wal_reindexes_only_changed_session_and_preserves_migration_settings() {
+    use crate::history::{fixtures::Scratch, scanner::scan_with, search::index_pending};
+    let scratch = Scratch::new();
+    let _guard = HomeGuard::set(&scratch.0);
+    let ws = scratch.path("ws");
+    let root = ws.join(".opencode");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(r#"PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,parent_id TEXT,time_archived INTEGER,time_updated INTEGER);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+        CREATE INDEX by_session ON session_message(session_id);
+        CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_updated INTEGER);
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);
+        INSERT INTO message VALUES('old','ses_1',1,'{"role":"user"}');
+        INSERT INTO part VALUES('old','old',1,'{"type":"text","text":"legacy"}');"#).unwrap();
+    let ws = ws.to_str().unwrap();
+    conn.execute("INSERT INTO session VALUES('ses_1',?1,1)", [ws])
+        .unwrap();
+    let app = scratch.db();
+    app.0
+        .lock()
+        .execute(
+            "INSERT INTO workspaces(id,path,name) VALUES('w',?1,'ws')",
+            [ws],
+        )
+        .unwrap();
+    let scan = || scan_with(&app, || {}).unwrap().reparsed;
+    assert_eq!(scan(), 1);
+    assert_eq!(index_pending(&app).unwrap(), 1);
+    app.0
+        .lock()
+        .execute_batch(
+            "UPDATE sessions SET pinned=1,custom_title='keep';
+        INSERT INTO meta VALUES('opencode-v2-deleted:bad.db'||char(31)||'ses_bad','{');",
+        )
+        .unwrap();
+    conn.execute(
+        "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<512)
+        INSERT INTO session_v2 SELECT 'ses_'||n,?1,NULL,NULL,2 FROM nums",
+        [ws],
+    )
+    .unwrap();
+    scan();
+    conn.execute_batch(r#"INSERT INTO session_message SELECT id,id,'user',1,2,'{"text":"first"}' FROM session_v2;"#).unwrap();
+    assert_eq!(scan(), 512);
+    assert_eq!(
+        app.read()
+            .query_row(
+                "SELECT pinned,custom_title FROM sessions WHERE session_id='ses_1'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            )
+            .unwrap(),
+        (1, "keep".into())
+    );
+    assert_eq!(index_pending(&app).unwrap(), 512);
+    assert_eq!(scan(), 0);
+    assert_eq!(index_pending(&app).unwrap(), 0);
+    conn.execute(
+        "UPDATE session_message SET data=replace(data,'first','other') WHERE id='ses_1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(scan(), 1);
+    assert_eq!(index_pending(&app).unwrap(), 1);
+    // 模拟同 stat 的旧来源：路径变化本身必须使全文索引失效。
+    app.0
+        .lock()
+        .execute(
+            "UPDATE sessions SET file_path=?1 WHERE session_id='ses_1'",
+            [crate::history::opencode_db_session_path(&file, "ses_1")
+                .to_str()
+                .unwrap()],
+        )
+        .unwrap();
+    app.0
+        .lock()
+        .execute("DELETE FROM meta WHERE key='stat_signature'", [])
+        .unwrap();
+    assert_eq!(scan(), 1);
+    assert_eq!(index_pending(&app).unwrap(), 1);
 }

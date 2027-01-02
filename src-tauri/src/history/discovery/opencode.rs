@@ -115,6 +115,7 @@ fn opencode_session_queries(
 pub(in crate::history) fn opencode_db_visible_sessions(
     db: &Path,
     session_ids: &[String],
+    deleted: &DeletedCopies,
 ) -> Option<std::collections::HashSet<String>> {
     if db.file_name().and_then(|n| n.to_str()) != Some("opencode.db") {
         return None;
@@ -130,22 +131,43 @@ pub(in crate::history) fn opencode_db_visible_sessions(
     if queries.is_empty() {
         return None;
     }
-    let source = queries.join(" UNION ALL ");
+    let mut source = queries.join(" UNION ALL ");
+    // 迁移尚未写入消息时，暂留原索引和用户设置，等下一次扫描确认。
+    if has_table(&conn, "session_v2").ok()? && has_table(&conn, "session").ok()? {
+        source.push_str(" UNION ALL SELECT id,directory,time_updated,1 FROM session_v2 v
+            WHERE parent_id IS NULL AND time_archived IS NULL AND EXISTS (SELECT 1 FROM session s WHERE s.id=v.id)
+            AND NOT EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=v.id)");
+    }
     let mut visible = std::collections::HashSet::new();
     // Chunk to stay well under SQLite's bound-variable limit.
     for chunk in session_ids.chunks(200) {
         let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("SELECT id FROM ({source}) WHERE id IN ({placeholders})");
+        let sql = format!(
+            "SELECT id,v2,coalesce(time_updated,0) FROM ({source}) WHERE id IN ({placeholders})"
+        );
         let mut stmt = conn.prepare(&sql).ok()?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                r.get::<_, String>(0)
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .ok()?;
-        for id in rows {
-            visible.insert(id.ok()?);
+        for row in rows {
+            let (id, v2, updated) = row.ok()?;
+            if v2
+                || deleted
+                    .get(db)
+                    .and_then(|rows| rows.get(&id))
+                    .and_then(|copy| copy.sqlite)
+                    != Some(updated)
+            {
+                visible.insert(id);
+            }
         }
     }
     Some(visible)

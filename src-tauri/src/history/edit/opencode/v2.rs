@@ -77,22 +77,23 @@ fn validate_message(original: &Value, edited: &Value, id: &str) -> Result<(), St
     check_db_edit(&original["message"], message, &["data"])?;
     check_db_data(message, id, None)?;
     let parts = index_parts(array(&original["parts"], "parts")?)?;
-    if original["message"]["data"] != message["data"] {
-        let data = &message["data"];
+    let old = &original["message"]["data"];
+    let data = &message["data"];
+    if old != data {
         match message["type"].as_str() {
-            Some("user") if !data["text"].is_string() => {
-                return Err("Invalid OpenCode user text".into())
-            }
+            Some("user") => validate_text(old, data)?,
             Some("assistant") => {
-                let content = array(&data["content"], "content")?;
-                if !parts.is_empty() && !content.is_empty() {
-                    return Err("Cannot mix inline and split OpenCode content".into());
+                check_db_edit(old, data, &["content"])?;
+                let before = array(&old["content"], "content")?;
+                let after = array(&data["content"], "content")?;
+                if before.len() != after.len() {
+                    return Err("Cannot resize inline OpenCode content".into());
                 }
-                for item in content {
-                    validate_content(item)?;
+                for (native, item) in before.iter().zip(after) {
+                    validate_content(native, item)?;
                 }
             }
-            _ => {}
+            _ => return Err("Read-only OpenCode message".into()),
         }
     }
     for (ordinal, part) in index_parts(array(&edited["parts"], "parts")?)? {
@@ -102,18 +103,28 @@ fn validate_message(original: &Value, edited: &Value, id: &str) -> Result<(), St
         check_db_edit(native, part, &["data"])?;
         same_fields(&native["data"], &part["data"], &["type"])?;
         if native["data"] != part["data"] {
-            validate_content(&part["data"])?;
+            validate_content(&native["data"], &part["data"])?;
         }
     }
     Ok(())
 }
 
-fn validate_content(item: &Value) -> Result<(), String> {
-    let kind = item["type"].as_str().ok_or("Missing OpenCode part type")?;
-    if matches!(kind, "text" | "reasoning") && !item["text"].is_string() {
-        return Err("Invalid OpenCode part text".into());
+fn validate_text(original: &Value, item: &Value) -> Result<(), String> {
+    check_db_edit(original, item, &["text"])?;
+    if !item["text"].is_string() {
+        return Err("Invalid OpenCode text".into());
     }
     Ok(())
+}
+
+fn validate_content(original: &Value, item: &Value) -> Result<(), String> {
+    if original == item {
+        return Ok(());
+    }
+    if !matches!(original["type"].as_str(), Some("text" | "reasoning")) {
+        return Err("Read-only OpenCode part".into());
+    }
+    validate_text(original, item)
 }
 
 pub(super) fn write(
@@ -143,7 +154,8 @@ pub(super) fn write(
         return Ok((previous, version));
     }
     let title = &edited["session"]["title"];
-    if original["session"]["title"] != *title && !title.is_string() {
+    crate::history::opencode_db::require_idle(&tx, id)?;
+    if !title.is_null() && !title.is_string() {
         return Err("Invalid OpenCode title".into());
     }
     edit::preserve_private_backup(
@@ -160,6 +172,7 @@ pub(super) fn write(
     }
     for (key, native) in before {
         let Some(entry) = after.get(key) else {
+            crate::history::opencode_db::release_media(&tx, id, Some(key)).map_err(db_error)?;
             if !array(&native["parts"], "parts")?.is_empty() {
                 tx.execute(
                     "DELETE FROM session_part WHERE message_id=?1 AND session_id=?2",

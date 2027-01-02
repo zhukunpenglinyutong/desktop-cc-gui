@@ -11,7 +11,7 @@ pub(super) fn messages(
     let mut messages = conn
         .prepare(
             "SELECT id, type, time_created, data FROM session_message
-         WHERE session_id=?1 AND type IN ('user', 'assistant') ORDER BY seq, id LIMIT ?2",
+         WHERE session_id=?1 AND type IN ('user', 'assistant') ORDER BY seq DESC, id DESC LIMIT ?2",
         )
         .map_err(|err| err.to_string())?;
     let rows = messages
@@ -47,7 +47,7 @@ pub(super) fn messages(
                 check_owner(&data, "id", &id)?;
                 check_owner(&data, "sessionID", session_id)?;
                 let parts = if role == "user" {
-                    user_parts(&data)
+                    user_parts(conn, session_id, &id, &data, mode)?
                 } else {
                     assistant_parts(&data, stored_parts.as_mut(), session_id, &id, mode)?
                 };
@@ -67,10 +67,18 @@ pub(super) fn messages(
             Err(_) => continue,
         }
     }
+    result.reverse();
     Ok(result)
 }
 
-fn user_parts(data: &Value) -> Vec<Value> {
+fn user_parts(
+    conn: &Connection,
+    session: &str,
+    message: &str,
+    data: &Value,
+    mode: OpenCodeReadMode,
+) -> Result<Vec<Value>, String> {
+    use base64::Engine as _;
     let mut parts = Vec::new();
     if let Some(text) = data["text"].as_str().filter(|text| !text.is_empty()) {
         parts.push(json!({"type": "text", "text": text}));
@@ -82,6 +90,33 @@ fn user_parts(data: &Value) -> Vec<Value> {
         else {
             continue;
         };
+        if let Some(hash) = file["uri"].as_str().and_then(|s| s.strip_prefix("media:")) {
+            let bytes = conn.query_row(
+                "SELECT CASE WHEN ?4 THEN b.data ELSE NULL END FROM blob b
+                 JOIN blob_ref r ON r.hash=b.hash
+                 WHERE r.session_id=?1 AND r.message_id=?2 AND b.hash=?3 AND b.mime=?5
+                   AND length(b.data) BETWEEN 1 AND ?6",
+                params![
+                    session,
+                    message,
+                    hash,
+                    mode.part_byte_cap.is_none(),
+                    mime,
+                    super::super::images::MAX_BLOB_IMAGE_BYTES
+                ],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            );
+            match bytes {
+                Ok(bytes) => {
+                    let encoded =
+                        base64::engine::general_purpose::STANDARD.encode(bytes.unwrap_or_default());
+                    parts.push(json!({"type":"file","mime":mime,"url":format!("data:{mime};base64,{encoded}")}));
+                }
+                Err(_) if mode.strict => return Err("export_incomplete".into()),
+                Err(_) => {}
+            }
+            continue;
+        }
         let url = file["uri"].as_str().map(str::to_owned).or_else(|| {
             file["data"]
                 .as_str()
@@ -91,7 +126,7 @@ fn user_parts(data: &Value) -> Vec<Value> {
             parts.push(json!({"type": "file", "mime": mime, "url": url}));
         }
     }
-    parts
+    Ok(parts)
 }
 
 fn assistant_parts(
@@ -126,42 +161,38 @@ fn assistant_parts(
             }
         }
     }
-    if parts.is_empty() {
-        if let Some(content) = data["content"].as_array() {
-            if mode.strict && content.len() > MAX_OPENCODE_PARTS_PER_MESSAGE {
-                return Err("export_opencode_limit".into());
-            }
-            parts.extend(content.iter().take(MAX_OPENCODE_PARTS_PER_MESSAGE).cloned());
-        } else if mode.strict {
-            return Err("export_incomplete".into());
+    if let Some(content) = data["content"].as_array() {
+        let remaining = MAX_OPENCODE_PARTS_PER_MESSAGE - parts.len();
+        if mode.strict && content.len() > remaining {
+            return Err("export_opencode_limit".into());
         }
+        parts.extend(content.iter().take(remaining).cloned());
+    } else if mode.strict && (parts.is_empty() || data.get("content").is_some()) {
+        return Err("export_incomplete".into());
     }
     for part in &mut parts {
         if part["type"] == "tool" {
             let state = &part["state"];
-            let output = state["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let output = if output.is_empty() {
-                state["error"]["message"].as_str().unwrap_or("")
-            } else {
-                &output
-            };
+            let failed = state["type"] == "failed"
+                || state["status"] == "failed"
+                || state["status"] == "error"
+                || state["error"].is_object();
+            let result = crate::engine::v2_tool_result(state, failed);
+            let mut converted = json!({"input":state["input"],"output":result["text"]});
+            if failed {
+                converted["failedResult"] = result;
+            }
             *part = json!({
                 "type": "tool",
                 "tool": part["name"],
                 "callID": part["id"],
                 "time": {"start": part.pointer("/time/created")},
-                "state": {"input": state["input"], "output": output},
+                "state": converted,
             });
         }
     }
     if let Some(tokens) = data.get("tokens") {
-        parts.push(json!({"type": "step-finish", "tokens": tokens}));
+        parts.push(json!({"type": "step-finish", "v2Usage": crate::engine::v2_usage(tokens)}));
     }
     Ok(parts)
 }

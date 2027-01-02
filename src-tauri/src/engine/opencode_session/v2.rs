@@ -152,7 +152,7 @@ fn tool_update(
     core.dispatch_event(state, event);
 }
 
-pub(super) fn v2_usage(tokens: &Value) -> Value {
+pub(crate) fn v2_usage(tokens: &Value) -> Value {
     // The schema types token counts as `number`; accept integer-valued floats.
     fn count(value: Option<&Value>) -> u64 {
         value
@@ -189,7 +189,7 @@ fn attach_v2_context(usage: Value, view: &TurnView, windows: &HashMap<String, u6
     )
 }
 
-fn v2_tool_result(data: &Value, failed: bool) -> Value {
+pub(crate) fn v2_tool_result(data: &Value, failed: bool) -> Value {
     let text = data
         .get("content")
         .and_then(Value::as_array)

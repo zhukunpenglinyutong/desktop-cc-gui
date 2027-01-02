@@ -152,6 +152,9 @@ pub(super) fn stat_all(
     }
     let mut stats: Vec<Option<(i64, i64)>> = Vec::with_capacity(candidates.len());
     for cand in candidates {
+        if cand.engine == "opencode" && crate::history::is_opencode_v2_address(&cand.path) {
+            signature_hasher.update(b"opencode-v2-rows-1");
+        }
         let sig = stat_signature(&cand.path);
         if let Some((size, mtime_ms)) = sig {
             signature_hasher.update(cand.path.to_string_lossy().as_bytes());
@@ -175,4 +178,32 @@ pub(super) fn stat_all(
         stats.push(sig);
     }
     (stats, format!("{:x}", signature_hasher.finalize()))
+}
+
+// 全局签名仍由 DB/WAL 决定。只有快路径未命中时才按库读取一次原始行，
+// 不依赖外部写入方同步更新 time_updated，也无需为未变化的会话解析 JSON。
+pub(super) fn refine_opencode_stats(candidates: &[Candidate], stats: &mut [Option<(i64, i64)>]) {
+    let mut databases = std::collections::HashMap::new();
+    for (index, cand) in candidates.iter().enumerate() {
+        if cand.engine == "opencode" && crate::history::is_opencode_v2_address(&cand.path) {
+            if let Some((db, id)) = crate::history::split_opencode_db_path(&cand.path) {
+                databases
+                    .entry(db)
+                    .or_insert_with(Vec::new)
+                    .push((index, id));
+            }
+        }
+    }
+    for (db, entries) in databases {
+        let ids: Vec<_> = entries.iter().map(|(_, id)| id.as_str()).collect();
+        let Ok(signatures) = crate::history::opencode_db::session_signatures(&db, &ids) else {
+            // 旧版或迁移中的表无法提供逐会话签名时，沿用原始 DB/WAL 签名。
+            continue;
+        };
+        for (index, id) in entries {
+            if let Some(sig) = signatures.get(&id) {
+                stats[index] = Some(*sig);
+            }
+        }
+    }
 }

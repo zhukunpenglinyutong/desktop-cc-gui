@@ -94,7 +94,7 @@ fn scan_inner(
     on_progress: impl Fn(crate::event_sink::ScanProgress),
     _guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> Result<ScanReport, String> {
-    let (input, signature) = candidates::preflight(db)?;
+    let (mut input, signature) = candidates::preflight(db)?;
     let candidates = &input.candidates;
     let total = candidates.len();
     let Some(tier1) = index::tier1_gate(db, signature)? else {
@@ -114,6 +114,7 @@ fn scan_inner(
         });
     };
 
+    candidates::refine_opencode_stats(candidates, &mut input.stats);
     let report = index::refresh(db, &input, &tier1, &on_progress)?;
     prune_missing_file_sessions(db, candidates)?;
     prune_stale_sessions(db)?;

@@ -113,15 +113,17 @@ fn upsert_stamp(
 /// Sessions-row stat, re-checked under SCAN_LOCK before any stamp: a file
 /// rewritten mid-parse must not be stamped at the new stat.
 fn stat_unchanged(conn: &rusqlite::Connection, row: &PendingSession) -> Result<bool, String> {
-    let current: Option<(i64, i64)> = conn
+    let current: Option<(i64, i64, String)> = conn
         .query_row(
-            "SELECT file_size, file_mtime_ms FROM sessions WHERE engine=?1 AND session_id=?2",
+            "SELECT file_size, file_mtime_ms, file_path FROM sessions WHERE engine=?1 AND session_id=?2",
             rusqlite::params![row.engine, row.session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    Ok(current == Some((row.file_size, row.file_mtime_ms)))
+    Ok(current.is_some_and(|(size, mtime, path)| {
+        size == row.file_size && mtime == row.file_mtime_ms && path == row.file_path
+    }))
 }
 
 /// Mark an unparseable session as attempted at its current stat. Previously
@@ -359,3 +361,18 @@ pub fn spawn_index(db: Arc<crate::db::Db>) {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn opencode_index_rejects_old_path_at_identical_stat() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let app = scratch.db();
+    app.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES('opencode','ses_x','/ws','old',5,6)",[]).unwrap();
+    let pending = pending_batch(&app).unwrap().pop().unwrap();
+    app.0
+        .lock()
+        .execute("UPDATE sessions SET file_path='new'", [])
+        .unwrap();
+    assert!(!stat_unchanged(&app.read(), &pending).unwrap());
+    stamp_failure(&app, &pending).unwrap();
+    assert_eq!(pending_count(&app).unwrap(), 1);
+}
