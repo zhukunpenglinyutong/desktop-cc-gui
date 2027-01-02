@@ -6,7 +6,9 @@ import base from "./vitest.config";
 const include = [
   "src/components/application/agent-thinking/agent-thinking.test.tsx",
   "src/components/application/ai-chat/create-root-cache-store.test.ts",
+  "src/components/application/ai-chat/cli-menu.test.tsx",
   "src/components/application/ai-chat/slash-command-menu.test.tsx",
+  "src/components/base/select/select.test.tsx",
   "src/features/bots/bot-avatar-view.test.tsx",
   "src/features/chat/active-monitor.test.ts",
   "src/features/chat/active-monitor.test.tsx",

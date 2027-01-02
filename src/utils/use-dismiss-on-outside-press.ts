@@ -40,6 +40,40 @@ export function useDismissOnOutsidePress(
   }, [isOpen]);
 }
 
+function watchTriggerPress(trigger: HTMLElement, pointerId: number) {
+  const controller = new AbortController();
+  const options = { capture: true, signal: controller.signal };
+  const reset = () => controller.abort();
+  let released = false;
+
+  // A second contact elsewhere must not end this press. After release, a
+  // fresh tap on the trigger may have a different pointerId.
+  document.addEventListener("pointerdown", (next) => {
+    if (next.pointerId === pointerId || (released && trigger.contains(next.target as Node))) reset();
+  }, options);
+  document.addEventListener("pointercancel", (cancel) => {
+    if (cancel.pointerId === pointerId) reset();
+  }, options);
+  document.addEventListener("pointerup", (up) => {
+    if (up.pointerId !== pointerId) return;
+    released = true;
+    if (!trigger.contains(up.target as Node)) reset();
+  }, options);
+  trigger.addEventListener("keydown", (event) => {
+    if (event.target !== trigger || event.isComposing || event.repeat) return;
+    const openList = trigger.getAttribute("aria-haspopup") === "listbox"
+      && (event.key === "ArrowDown" || event.key === "ArrowUp");
+    if (event.key === "Enter" || event.key === " " || openList) reset();
+  }, options);
+  trigger.addEventListener("click", () => {
+    // Touch compatibility clicks can arrive in a later task without the
+    // original pointerId. Let React handle the click before cleanup.
+    const timer = window.setTimeout(reset, 0);
+    controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  }, options);
+  return controller;
+}
+
 /**
  * Companion fix for the same `isNonModal` popovers: pressing the trigger
  * while the popover is open should close it (toggle), but React Aria fires
@@ -57,38 +91,38 @@ export function useTriggerToggle(
   isOpen: boolean,
   triggerRef: RefObject<HTMLElement | null>,
 ) {
-  const suppressReopenRef = useRef(false);
+  // Blur can commit a close on mousedown, before React Aria handles click.
+  // Keep this one press alive across that render, regardless of hold time.
+  const press = useRef<AbortController | null>(null);
+  useEffect(() => () => press.current?.abort(), []);
 
   useEffect(() => {
     if (!isOpen) return;
 
-    let safetyTimer: number | undefined;
+    // A dialog reused during exit misses its mount autofocus. Keep focus
+    // inside it for Esc, without overriding a child or Select's listbox.
+    const trigger = triggerRef.current;
+    const id = trigger?.getAttribute("aria-controls");
+    if (id && document.activeElement === trigger) {
+      const panel = document.getElementById(id);
+      if (panel?.getAttribute("role") === "dialog") panel.focus({ preventScroll: true });
+    }
+
     const handlePointerDown = (event: PointerEvent) => {
-      if (!triggerRef.current?.contains(event.target as Node)) return;
-      suppressReopenRef.current = true;
-      // Safety valve: only the very next open within this click may be
-      // swallowed; never leave a stale suppression behind.
-      safetyTimer = window.setTimeout(() => {
-        suppressReopenRef.current = false;
-      }, 400);
+      const button = triggerRef.current;
+      if (event.button !== 0 || event.isPrimary === false || !button?.contains(event.target as Node)) return;
+      press.current?.abort();
+      press.current = watchTriggerPress(button, event.pointerId);
     };
 
     document.addEventListener("pointerdown", handlePointerDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown, true);
-      clearTimeout(safetyTimer);
-      // Suppression only matters while open; never carry a stale one into
-      // the next open.
-      suppressReopenRef.current = false;
-    };
+    return () => document.removeEventListener("pointerdown", handlePointerDown, true);
   }, [isOpen, triggerRef]);
 
   return (next: boolean) => {
-    if (next && suppressReopenRef.current) {
-      suppressReopenRef.current = false;
-      return false;
-    }
-    return true;
+    if (!next || !press.current || press.current.signal.aborted) return true;
+    press.current.abort();
+    return false;
   };
 }
 
