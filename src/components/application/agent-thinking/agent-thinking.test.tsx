@@ -20,6 +20,7 @@ describe("AgentThinking", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
   });
 
   it("renders label and timer correctly", () => {
@@ -34,6 +35,35 @@ describe("AgentThinking", () => {
 
     expect(container.textContent).toContain("响应中");
     expect(container.textContent).toMatch(/\d+\.\d+s/);
+  });
+
+  it("carries a timer tick just before one minute and keeps counting from the original start", () => {
+    vi.useFakeTimers();
+    act(() => root.render(<AgentThinking label="响应中" startedAt={Date.now() - 59_475} />));
+    expect(container.textContent).toContain("59.5s");
+
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(container.textContent).toContain("1m0s");
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(container.textContent).toContain("1m0s");
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(container.textContent).toContain("1m1s");
+  });
+
+  it.each([
+    [59_949, "59.9s"],
+    [59_950, "1m0s"],
+    [59_999, "1m0s"],
+    [3_600_000, "1h0m"],
+  ] as const)("shows the current elapsed time when a hidden tab resumes at %i ms", (ms, expected) => {
+    vi.useFakeTimers();
+    const startedAt = Date.now();
+    act(() => root.render(<AgentThinking label="响应中" startedAt={startedAt} paused />));
+    act(() => { vi.advanceTimersByTime(ms); });
+    expect(container.textContent).toBe("响应中0.0s");
+
+    act(() => root.render(<AgentThinking label="响应中" startedAt={startedAt} />));
+    expect(container.textContent).toContain(expected);
   });
 
   it("applies custom durationFormatter", () => {

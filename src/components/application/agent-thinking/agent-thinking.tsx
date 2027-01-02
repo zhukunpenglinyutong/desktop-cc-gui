@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { cx } from "@/utils/cx";
+import { formatElapsed } from "@/utils/format-elapsed";
 
 /**
  * Agent Thinking — the agent "thinking" state that sits above a chat composer
@@ -247,14 +248,6 @@ function InfinityIndicator() {
 
 /* ------------------------------------------------------------------ timer */
 
-/** Under 60s: "12.3s"; 60s+: "2m12s"; 1h+: "1h23m" (finer units are noise at that scale). */
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const m = Math.floor(seconds / 60);
-  if (m < 60) return `${m}m${Math.floor(seconds % 60)}s`;
-  return `${Math.floor(m / 60)}h${m % 60}m`;
-}
-
 function ElapsedTimer({
   startedAt,
   formatter,
@@ -300,7 +293,7 @@ function ElapsedTimer({
     };
   }, [startedAt, paused]);
 
-  const raw = formatElapsed(elapsed);
+  const raw = formatElapsed(elapsed, "live");
   return (
     <span className="font-mono text-caption-1-regular text-text-tertiary tabular-nums">
       {formatter ? formatter(raw) : raw}

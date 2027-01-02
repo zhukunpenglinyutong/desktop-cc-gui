@@ -58,35 +58,63 @@ fn npm_package_covers_every_npm_engine() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn run_streaming_emits_scoped_lines_then_finished() {
-    use std::sync::Mutex as StdMutex;
+struct ProgressLog {
+    events: std::sync::Mutex<Vec<serde_json::Value>>,
+    acknowledge_stdout: Option<std::path::PathBuf>,
+}
 
-    use crate::event_sink::Emit;
-
-    struct Collector {
-        raws: StdMutex<Vec<String>>,
-    }
-    impl Emit for Collector {
-        fn emit_json(&self, _name: &str, raw_json: &str) {
-            self.raws
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(raw_json.to_string());
+#[cfg(unix)]
+impl crate::event_sink::Emit for ProgressLog {
+    fn emit_json(&self, name: &str, raw_json: &str) {
+        assert_eq!(name, crate::event_sink::CLI_UPDATE_PROGRESS_EVENT);
+        let batch = serde_json::from_str::<Vec<serde_json::Value>>(raw_json).unwrap();
+        let mut events = self.events.lock().unwrap();
+        events.extend(batch);
+        if let Some(ack) = &self.acknowledge_stdout {
+            if events.last().is_some_and(|e| e["line"] == "out2") {
+                std::fs::create_dir(ack).unwrap();
+            }
         }
     }
+}
 
-    let collector = Arc::new(Collector {
-        raws: StdMutex::new(Vec::new()),
+#[cfg(unix)]
+fn record_progress(
+    acknowledge_stdout: Option<std::path::PathBuf>,
+) -> (ProgressReporter, Arc<ProgressLog>) {
+    let collector = Arc::new(ProgressLog {
+        events: std::sync::Mutex::new(Vec::new()),
+        acknowledge_stdout,
     });
     let emitters = crate::event_sink::BroadcastEmit::new(collector.clone());
     let reporter = ProgressReporter::new(emitters, "run-test".to_string(), "kimi".to_string());
+    (reporter, collector)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_streaming_emits_scoped_lines_then_finished() {
+    // Independent pipes cannot prove a cross-stream write order. Require
+    // delivery of both live lines before the fixture can write to stderr.
+    let ack = std::env::temp_dir().join(format!("ccgui-ack-{}", uuid::Uuid::new_v4()));
+    let (reporter, collector) = record_progress(Some(ack.clone()));
     let mut command = Command::new("bash");
-    command.args(["-c", "printf 'out1\\nout2\\n'; printf 'err1\\n' >&2"]);
+    command
+        .args([
+            "-c",
+            r#"
+        printf 'out1\nout2\n'
+        until [ -d "$1" ]; do sleep 0.01; done
+        printf 'err1\n' >&2
+    "#,
+            "installer",
+        ])
+        .arg(&ack);
 
     let output = run_streaming(&mut command, Duration::from_secs(10), &reporter)
         .await
         .unwrap();
+    std::fs::remove_dir(ack).expect("the running installer never received its acknowledgment");
 
     // Captured text is unchanged from run_capture semantics.
     assert_eq!(output.stdout, "out1\nout2\n");
@@ -94,14 +122,7 @@ async fn run_streaming_emits_scoped_lines_then_finished() {
     assert_eq!(output.status.map(|s| s.success()), Some(true));
     assert!(!output.timed_out);
 
-    // The sink flushes events as JSON arrays; flatten them.
-    let events: Vec<serde_json::Value> = collector
-        .raws
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .flat_map(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).unwrap())
-        .collect();
+    let events = collector.events.lock().unwrap();
     // Every event carries the run scope.
     assert!(events.iter().all(|e| e["runId"] == "run-test"));
     assert_eq!(events.first().unwrap()["phase"], "started");
@@ -116,6 +137,53 @@ async fn run_streaming_emits_scoped_lines_then_finished() {
         lines,
         vec![("stdout", "out1"), ("stdout", "out2"), ("stderr", "err1")]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn streaming_drains_both_pipes_before_reporting_failure_once() {
+    let (reporter, collector) = record_progress(None);
+    let mut command = Command::new("bash");
+    // Exceed the pipe and event batch sizes. Neither final line has a newline.
+    command.args([
+        "-c",
+        r#"
+        for ((i=0; i<1024; i++)); do
+            printf 'out%080d\n' "$i"
+            printf 'err%080d\n' "$i" >&2
+        done
+        printf 'out-tail'
+        printf 'err-tail' >&2
+        exit 7
+    "#,
+    ]);
+    let output = run_streaming(&mut command, Duration::from_secs(10), &reporter)
+        .await
+        .unwrap();
+    assert!(!output.timed_out);
+    assert_eq!(output.status.unwrap().code(), Some(7));
+
+    let events = collector.events.lock().unwrap();
+    assert_eq!(events.len(), 2 + 2 * 1025);
+    assert_eq!(events.first().unwrap()["phase"], "started");
+    assert_eq!(events.last().unwrap()["phase"], "finished");
+    assert_eq!(events.last().unwrap()["exitOk"], false);
+    for (phase, prefix, captured) in [
+        ("stdout", "out", output.stdout),
+        ("stderr", "err", output.stderr),
+    ] {
+        let mut lines = events.iter().filter(|e| e["phase"] == phase);
+        let mut expected = String::new();
+        for i in 0..1024 {
+            let line = format!("{prefix}{i:080}");
+            assert_eq!(lines.next().unwrap()["line"], line);
+            expected.push_str(&line);
+            expected.push('\n');
+        }
+        assert_eq!(lines.next().unwrap()["line"], format!("{prefix}-tail"));
+        assert!(lines.next().is_none());
+        assert_eq!(captured, format!("{expected}{prefix}-tail\n"));
+    }
 }
 
 /// Windows npm globals are `%APPDATA%\npm\<cli>.cmd` shims next to a

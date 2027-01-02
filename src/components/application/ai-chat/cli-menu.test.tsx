@@ -2,7 +2,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
-import { CliMenu } from "./cli-menu";
+import { CliMenu, type EffortLevel } from "./cli-menu";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -28,6 +28,8 @@ const CHANNELS = {
 
 function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
   const [engine, setEngine] = useState(initialEngine);
+  const [models, setModels] = useState<Record<string, string>>({ codex: "gpt-6-astra" });
+  const [efforts, setEfforts] = useState<Record<string, EffortLevel>>({ codex: "high" });
   const [selectedChannels, setSelectedChannels] = useState({ codex: "c1" });
   return (
     <CliMenu
@@ -35,10 +37,10 @@ function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
       value={engine}
       onChange={setEngine}
       modelsByEngine={MODELS}
-      models={{}}
-      onModelChange={() => {}}
-      efforts={{}}
-      onEffortChange={() => {}}
+      models={models}
+      onModelChange={(id, model) => setModels((prev) => ({ ...prev, [id]: model }))}
+      efforts={efforts}
+      onEffortChange={(id, level) => setEfforts((prev) => ({ ...prev, [id]: level }))}
       channelsByEngine={CHANNELS}
       selectedChannels={selectedChannels}
       onChannelChange={(engine, id) => {
@@ -77,6 +79,7 @@ describe("CliMenu flyout switching", () => {
     act(() => root.unmount());
     container.remove();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   const render = (initialEngine?: string) =>
@@ -104,8 +107,10 @@ describe("CliMenu flyout switching", () => {
   const openMenu = async () => {
     const chip = container.querySelector<HTMLButtonElement>("button")!;
     await act(async () => {
+      chip.focus();
       chip.click();
     });
+    return chip;
   };
 
   const enter = async (element: Element) => {
@@ -153,6 +158,139 @@ describe("CliMenu flyout switching", () => {
     const tooltip = document.querySelector('[role="tooltip"]');
     expect(tooltip?.textContent).toContain("Claude Code / deepseek-v4.1-flash");
     expect(tooltip?.textContent).toContain("relay/deepseek-v4.1-flash");
+  });
+
+  // jsdom has no PointerEvent. Give each contact a stable identity.
+  const pointer = (type: string, pointerId = 1) =>
+    Object.assign(new MouseEvent(type, { bubbles: true }), { pointerId });
+
+  // Flush blur separately, before React Aria receives the click.
+  const press = (chip: HTMLButtonElement) =>
+    act(async () => {
+      chip.dispatchEvent(pointer("pointerdown"));
+      chip.focus();
+    });
+
+  const pressToClose = async () => {
+    render("codex");
+    const chip = await openMenu();
+    expect(document.activeElement).toBe(document.querySelector('[role="dialog"]'));
+    await press(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    return chip;
+  };
+
+  const release = (chip: HTMLButtonElement) =>
+    act(async () => {
+      chip.dispatchEvent(pointer("pointerup"));
+      chip.click();
+    });
+
+  it("连续点击底部模型入口时，每次按下和松开只切换一次", async () => {
+    render("codex");
+    const chip = container.querySelector<HTMLButtonElement>("button")!;
+    const label = chip.getAttribute("aria-label");
+    expect(label).toBe("Codex CLI / gpt-6-astra · high");
+    for (const open of [true, false, true, false]) {
+      await press(chip);
+      await release(chip);
+      expect(chip.getAttribute("aria-expanded")).toBe(String(open));
+      if (open) expect(document.activeElement).toBe(document.querySelector('[role="dialog"]'));
+      expect(document.querySelectorAll("[data-engine-flyout]")).toHaveLength(open ? 1 : 0);
+      expect(chip.getAttribute("aria-label")).toBe(label);
+    }
+  });
+
+  it.each(["Escape", "Shift", "Tab", "ArrowDown"])("按住入口时按 %s，松手后菜单保持关闭", async (key) => {
+    const chip = await pressToClose();
+    await act(async () => {
+      chip.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      if (key === "Tab") container.appendChild(document.createElement("button")).focus();
+    });
+    await release(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("另一根手指在外部点按或取消，不干扰入口上尚未松开的指针", async () => {
+    const chip = await pressToClose();
+    await act(async () => {
+      document.body.dispatchEvent(pointer("pointerdown", 2));
+      document.body.dispatchEvent(pointer("pointercancel", 2));
+      document.body.dispatchEvent(pointer("pointerdown", 3));
+      document.body.dispatchEvent(pointer("pointerup", 3));
+      document.body.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await release(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    await click(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("收起动画中重开时焦点回到复用的菜单，Esc 能关闭它", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    render("codex");
+    const chip = await openMenu();
+    // Finish the first mount's autofocus, then reopen before another frame.
+    act(() => { vi.advanceTimersToNextFrame(); });
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(document.activeElement).toBe(dialog);
+    // Keep React Aria's exit transition pending across the second open.
+    const { promise: finished, resolve } = Promise.withResolvers<void>();
+    Object.defineProperty(dialog.closest("[data-trigger]")!, "getAnimations", {
+      value: () => [{ finished }],
+    });
+    await press(chip);
+    await release(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    expect(dialog.closest("[data-exiting]")).not.toBeNull();
+    expect(document.activeElement).toBe(chip);
+    await press(chip);
+    await release(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => resolve());
+    expect(document.activeElement).toBe(dialog);
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("触屏松开后延迟到达的点击不会重新展开菜单", async () => {
+    render("codex");
+    const chip = await openMenu();
+    await act(async () => {
+      chip.dispatchEvent(pointer("pointerdown"));
+      chip.dispatchEvent(pointer("pointerup"));
+      chip.focus();
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    // Taps can deliver the compatibility click in a later task.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await click(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    await click(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it.each(["pointercancel", "pointerup"])("取消或拖出松开（%s）后不拦截下一次打开", async (type) => {
+    const chip = await pressToClose();
+    await act(async () => {
+      document.body.dispatchEvent(pointer(type));
+      chip.click();
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+    expect(flyoutTitle()).toContain("Codex");
+  });
+
+  it.each(["Enter", " "])("松开后未产生点击，仍能通过键盘 %s 打开", async (key) => {
+    const chip = await pressToClose();
+    await act(async () => {
+      chip.dispatchEvent(pointer("pointerup"));
+      chip.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      chip.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
   });
 
   it("点击菜单外关闭后清空模型搜索", async () => {

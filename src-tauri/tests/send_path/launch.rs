@@ -1,5 +1,95 @@
 use super::*;
 
+// Give the app a real controlling terminal without changing the session of
+// the shared test runner. Only the nested process runs the fake CLI.
+#[cfg(unix)]
+fn run_with_controlling_terminal(test: &str, flag: &str) {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+    command.args(["--exact", test, "--nocapture"]);
+    command.env(flag, "1");
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    // macOS can hold the session leader in exit until we drain the PTY.
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut log = String::new();
+        reader.read_to_string(&mut log).unwrap();
+        log
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let status = child.try_wait().unwrap();
+        if reader.is_finished() {
+            if let Some(status) = status {
+                break status;
+            }
+        }
+        if Instant::now() >= deadline {
+            if status.is_none() {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            panic!("PTY test did not finish");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // A stale --exact filter also exits successfully. Require our marker.
+    let log = reader.join().unwrap();
+    assert!(
+        status.success() && log.contains("tty-turn-complete"),
+        "{log}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn grandchild_reading_dev_tty_does_not_suspend_claude() {
+    const FLAG: &str = "CCGUI_TEST_CLAUDE_IN_PTY";
+    let _env_guard = TestEnv::preserve(ENV_LOCK.lock().unwrap());
+    if std::env::var_os(FLAG).is_none() {
+        return run_with_controlling_terminal(
+            "launch::grandchild_reading_dev_tty_does_not_suspend_claude",
+            FLAG,
+        );
+    }
+
+    std::fs::File::open("/dev/tty").expect("the app must have a controlling terminal");
+    // Simulate a helper prompting for a password. With only process_group(0),
+    // this read stops both cat and the fake Claude before the first event.
+    let body = r#"if /bin/cat /dev/tty > /dev/null 2>tty-error; then exit 1; fi
+echo '{"type":"system","subtype":"init","session_id":"tty"}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"继续🙂"}}}'
+echo '{"type":"result","subtype":"success","session_id":"tty"}'
+"#;
+    let (app, events, run, workspace) = start_approval_run("tty", body, "auto").await;
+    if eventually(|| position(&events, "done")).await.is_none() {
+        engine::interrupt_run(app.state(), run).await.unwrap();
+        panic!("a descendant reading /dev/tty stalled the turn");
+    }
+    let error = std::fs::read_to_string(workspace.join("tty-error")).unwrap();
+    assert!(error.contains("/dev/tty"), "{error}");
+    let events = events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["kind"] == "delta" && e["data"] == "继续🙂"));
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(!events.iter().any(|e| e["kind"] == "error"));
+    assert!(app
+        .state::<AppState>()
+        .processes
+        .0
+        .lock()
+        .unwrap()
+        .is_empty());
+    println!("tty-turn-complete");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
