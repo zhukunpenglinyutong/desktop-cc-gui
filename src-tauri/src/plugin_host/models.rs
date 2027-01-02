@@ -258,6 +258,7 @@ pub(super) async fn catalog(
             engine_id.clone(),
             workspace.clone(),
             None,
+            None,
         )
         .await;
         let catalog = catalog_or_error(&engine_id, catalog, &mut result.errors);

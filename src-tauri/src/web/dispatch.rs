@@ -230,6 +230,8 @@ struct EngineArgs {
     workspace: Option<String>,
     #[serde(default)]
     force: Option<bool>,
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 
 #[derive(Deserialize)]

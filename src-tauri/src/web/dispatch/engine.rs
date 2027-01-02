@@ -124,8 +124,14 @@ routes! {
     list_engines => ser(crate::engine::list_engines().await),
     list_engine_models(a: EngineArgs) =>
         ser(
-            crate::engine::models::list_engine_models(app.state(), a.engine, a.workspace, a.force)
-                .await,
+            crate::engine::models::list_engine_models(
+                app.state(),
+                a.engine,
+                a.workspace,
+                a.force,
+                a.provider_id,
+            )
+            .await,
         ),
 }
 

@@ -1623,6 +1623,12 @@ export function settingsMessages(text: Localize) {
     cliFetchModels: text("拉取模型", "Fetch models", "모델 가져오기"),
     cliFetchModelsLoading: text("拉取中…", "Fetching…", "가져오는 중…"),
     cliFetchModelsCount: text("已加载 {{count}} 个模型", "{{count}} models loaded", "모델 {{count}}개 불러옴"),
+    cliFetchModelsCliVerified: text("已通过 agy CLI 验证", "Verified via agy CLI", "agy CLI로 확인됨"),
+    cliFetchModelsHttpFallback: text(
+      "通过 HTTP 回退加载（未经 agy CLI 验证）：agy 对话仅发送 Authorization: Bearer，若网关仅接受 x-goog-api-key 或校验 CLI 客户端头，发送消息时可能返回 401。",
+      "Loaded via HTTP fallback (not verified by agy CLI): agy chat sends Authorization: Bearer only, so gateways requiring x-goog-api-key or CLI client headers may return 401 on chat.",
+      "HTTP 폴백으로 불러옴(agy CLI 미검증): agy 채팅은 Authorization: Bearer만 전송하므로 x-goog-api-key나 CLI 헤더만 허용하는 게이트웨이에서는 대화 시 401이 발생할 수 있습니다.",
+    ),
     cliSavedModelsCount: text("已保存 {{count}} 个模型", "{{count}} models saved", "모델 {{count}}개 저장됨"),
     cliFetchModelsEmpty: text("未返回模型", "No models returned", "반환된 모델 없음"),
     cliFetchModelsNeedUrl: text("请先填写 API URL", "Enter an API URL first", "먼저 API URL을 입력하세요"),

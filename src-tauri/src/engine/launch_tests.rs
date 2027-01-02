@@ -175,3 +175,111 @@ fn channel_model_reaches_overlay_when_request_has_no_model() {
     assert_eq!(overlay["env"]["CODEBUDDY_MODEL"], "channel-model");
     cleanup_staged_files(&launch.built.cleanup_files);
 }
+
+#[test]
+fn agy_launch_isolates_wsl_channel_falls_back_channel_model_and_gates_gateway_effort() {
+    let home = ScratchHome::new();
+    let mut config = crate::config::CliConfig::default();
+    let section = config.section_mut("agy").unwrap();
+    section.providers.insert(
+        "gw".into(),
+        serde_json::json!({
+            "baseUrl": "https://gw.example/v1",
+            "apiKey": "sk-local-secret",
+            "wireProtocol": "openai",
+            "model": "deepseek-r1",
+            "models": ["deepseek-r1", "claude-sonnet-4-6", "gemini-3.1-pro-preview"]
+        }),
+    );
+    section.current = Some("gw".into());
+    crate::paths::ensure_dirs().unwrap();
+    crate::settings::atomic_write(
+        &crate::paths::config_path(),
+        &serde_json::to_string(&config).unwrap(),
+    )
+    .unwrap();
+
+    let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
+    let ws = home.dir.join("workspace");
+    let ws_str = ws.to_str().unwrap();
+
+    let launch_agy = |model: Option<&str>, effort: Option<&str>, wsl: bool| {
+        prepare_launch(
+            LaunchPurpose::Send(&db),
+            "agy",
+            ws_str,
+            None,
+            "hello".into(),
+            Vec::new(),
+            None,
+            None,
+            model.map(str::to_string),
+            effort.map(str::to_string),
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            wsl,
+        )
+        .unwrap()
+    };
+
+    let envs_of = |launch: &Launch| -> HashMap<String, Option<String>> {
+        launch
+            .built
+            .command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect()
+    };
+    let args_of = |launch: &Launch| -> Vec<String> {
+        launch
+            .built
+            .command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect()
+    };
+
+    // 1. Remote WSL without explicit provider_id must not leak local agy gateway env or model.
+    let wsl_launch = launch_agy(None, Some("medium"), true);
+    let wsl_envs = envs_of(&wsl_launch);
+    assert!(!wsl_envs.contains_key("AGY_LLM_GATEWAY_URL"));
+    assert!(!wsl_envs.contains_key("AGY_LLM_GATEWAY_API_KEY"));
+    assert_eq!(wsl_launch.req.model, None);
+
+    // 2. Local gateway with empty request/default model falls back to channel `model`,
+    // and omits `--effort` for non-Gemini models (`deepseek-r1`).
+    let fallback_launch = launch_agy(None, Some("medium"), false);
+    assert_eq!(fallback_launch.req.model.as_deref(), Some("deepseek-r1"));
+    let fallback_args = args_of(&fallback_launch);
+    assert!(fallback_args.windows(2).any(|w| w == ["--model", "deepseek-r1"]));
+    assert!(!fallback_args.contains(&"--effort".to_string()));
+    let fallback_envs = envs_of(&fallback_launch);
+    assert_eq!(
+        fallback_envs.get("AGY_LLM_GATEWAY_URL").and_then(|v| v.as_deref()),
+        Some("https://gw.example/v1")
+    );
+    assert!(fallback_envs
+        .get("AGY_LLM_GATEWAY_EXTRA_MODELS")
+        .and_then(|v| v.as_deref())
+        .is_some_and(|v| v.contains("deepseek-r1")));
+
+    // 3. Gateway mode also omits `--effort` for Claude, while keeping it for Gemini.
+    let claude_gw = launch_agy(Some("claude-sonnet-4-6"), Some("medium"), false);
+    assert!(!args_of(&claude_gw).contains(&"--effort".to_string()));
+    let gemini_gw = launch_agy(Some("gemini-3.1-pro-preview"), Some("medium"), false);
+    assert!(args_of(&gemini_gw)
+        .windows(2)
+        .any(|w| w == ["--effort", "medium"]));
+}

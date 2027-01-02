@@ -255,6 +255,59 @@ pub fn get_cli_config() -> Result<CliConfig, String> {
     read_config()
 }
 
+fn agy_fingerprint_of(provider: &Value) -> Option<String> {
+    crate::provider_files::channel_env("agy", provider)
+        .ok()
+        .map(|env| crate::engine::models::agy_channel_cache_fingerprint(Some(&env)))
+}
+
+fn invalidate_changed_agy_catalogs(previous: &ProviderSection, updated: &ProviderSection) {
+    if updated.current.as_deref() == Some(DISABLED_PROVIDER_ID) {
+        crate::engine::models::invalidate_local_catalog("agy");
+        return;
+    }
+    let mut fingerprints: Vec<String> = Vec::new();
+    let mut push = |fp: String| {
+        if !fingerprints.contains(&fp) {
+            fingerprints.push(fp);
+        }
+    };
+    // Only invalidate slots whose channel payload actually changed (added,
+    // edited, or deleted), so editing an unrelated backup channel never
+    // cancels an in-flight probe for the active channel.
+    for (id, prev_val) in &previous.providers {
+        if updated.providers.get(id) != Some(prev_val) {
+            if let Some(fp) = agy_fingerprint_of(prev_val) {
+                push(fp);
+            }
+        }
+    }
+    for (id, next_val) in &updated.providers {
+        if previous.providers.get(id) != Some(next_val) {
+            if let Some(fp) = agy_fingerprint_of(next_val) {
+                push(fp);
+            }
+        }
+    }
+    if previous.current != updated.current {
+        for cur in [&previous.current, &updated.current] {
+            let id = cur.as_deref().unwrap_or("").trim();
+            if is_official_provider(id) {
+                push(crate::engine::models::agy_channel_cache_fingerprint(None));
+            } else if let Some(val) = updated
+                .providers
+                .get(id)
+                .or_else(|| previous.providers.get(id))
+            {
+                if let Some(fp) = agy_fingerprint_of(val) {
+                    push(fp);
+                }
+            }
+        }
+    }
+    crate::engine::models::invalidate_agy_catalog_fingerprints(&fingerprints);
+}
+
 /// Lock-free core of mutate_section: callers that already hold the
 /// ConfigStore lock (cc_switch's multi-engine import) use this directly.
 pub(crate) fn mutate_section_unlocked(
@@ -267,10 +320,11 @@ pub(crate) fn mutate_section_unlocked(
         .ok_or_else(|| format!("unknown engine: {engine}"))?;
     let previous = section.clone();
     mutate(section)?;
+    let updated = section.clone();
     crate::provider_files::migrate_legacy(engine, &previous)?;
     write_config(&config)?;
     if engine == "agy" {
-        crate::engine::models::invalidate_local_catalog("agy");
+        invalidate_changed_agy_catalogs(&previous, &updated);
     }
     Ok(())
 }

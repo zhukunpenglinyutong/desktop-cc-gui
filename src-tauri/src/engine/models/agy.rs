@@ -20,12 +20,14 @@ const FALLBACK: &[(&str, &str)] = &[
 /// Cached per-binary offline fallback model id list that `agy models` prints
 /// with exit code 0 when its gateway request fails (401 / unreachable).
 /// Detecting this dynamically avoids hardcoding version-specific fallback ids.
-static OFFLINE_FALLBACK_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, Option<Vec<String>>>>> =
+/// Only successful non-empty parses are cached so a transient first failure
+/// never permanently disables fallback detection.
+static OFFLINE_FALLBACK_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, Vec<String>>>> =
     LazyLock::new(Default::default);
 
 async fn agy_offline_fallback_ids(bin: &str) -> Option<Vec<String>> {
     if let Some(cached) = OFFLINE_FALLBACK_CACHE.lock().get(bin).cloned() {
-        return cached;
+        return Some(cached);
     }
     let mut env = HashMap::new();
     env.insert(
@@ -55,16 +57,17 @@ async fn agy_offline_fallback_ids(bin: &str) -> Option<Vec<String>> {
                 .into_iter()
                 .map(|m| m.id)
                 .collect();
-            (!parsed.is_empty()).then_some(parsed)
+            if parsed.is_empty() {
+                return None;
+            }
+            parsed
         }
-        // A transient timeout must not poison the cache for the rest of the session.
-        Err(ProbeError::Timeout(_)) => return None,
-        Err(ProbeError::Failed(_)) => None,
+        Err(ProbeError::Timeout(_)) | Err(ProbeError::Failed(_)) => return None,
     };
     OFFLINE_FALLBACK_CACHE
         .lock()
         .insert(bin.to_string(), ids.clone());
-    ids
+    Some(ids)
 }
 
 fn matches_offline_fallback(
@@ -146,7 +149,9 @@ pub(crate) async fn probe_agy_gateway_models(
     wire_protocol: &str,
 ) -> Result<Option<Vec<String>>, String> {
     let mut env = HashMap::new();
-    env.insert("AGY_LLM_GATEWAY_URL".to_string(), base_url.trim().to_string());
+    let normalized =
+        crate::provider_files::normalize_agy_gateway_url(base_url, Some(wire_protocol));
+    env.insert("AGY_LLM_GATEWAY_URL".to_string(), normalized);
     let key = api_key.trim();
     if !key.is_empty() {
         env.insert("AGY_LLM_GATEWAY_API_KEY".to_string(), key.to_string());
@@ -442,6 +447,54 @@ claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)
         );
         let bad_catalog = agy_catalog(&bin, Some(&bad_env)).await;
         assert!(!bad_catalog.authoritative);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_fallback_probe_failure_is_not_cached_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-agy-offline-retry-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("first-run");
+        let script = dir.join("flaky-agy");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$AGY_LLM_GATEWAY_URL\" = \"http://127.0.0.1:1\" ]; then\n\
+                   if [ ! -f \"{marker}\" ]; then\n\
+                     touch \"{marker}\"\n\
+                     exit 1\n\
+                   fi\n\
+                   printf 'gemini-offline-only\\tOffline Only\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 printf 'gemini-offline-only\\tOffline Only\\n'\n",
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = script.to_string_lossy().to_string();
+
+        // First probe sees the offline baseline fail, so it cannot yet detect
+        // the fallback; the failure must NOT be cached.
+        let first = probe_agy_gateway_models(&bin, "https://bad.example", "sk-bad", "openai")
+            .await
+            .unwrap();
+        assert_eq!(first, Some(vec!["gemini-offline-only".to_string()]));
+
+        // Second probe retries the offline baseline, succeeds, and classifies
+        // the identical list as offline fallback -> Ok(None).
+        let second = probe_agy_gateway_models(&bin, "https://bad.example", "sk-bad", "openai")
+            .await
+            .unwrap();
+        assert_eq!(second, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

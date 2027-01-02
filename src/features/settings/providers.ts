@@ -100,12 +100,14 @@ const ENV_MODEL_KEY: Partial<Record<EngineId, string>> = {
 
 export type AgyWireProtocol = "openai" | "genai";
 
-/** Normalized Antigravity gateway protocol ("openai" | "genai", default "genai"). */
+/** Normalized Antigravity gateway protocol ("openai" | "genai", default "genai").
+ *  Matches backend `channel_env` precedence: raw env (`settingsConfig.env` >
+ *  `env`) wins over the flat `wireProtocol` field. */
 export function agyWireProtocol(raw: unknown): AgyWireProtocol {
   const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const rawValue =
-    asString(o.wireProtocol).trim() ||
-    asString(channelEnv(raw).AGY_LLM_GATEWAY_WIRE_PROTOCOL).trim();
+    asString(channelEnv(raw).AGY_LLM_GATEWAY_WIRE_PROTOCOL).trim() ||
+    asString(o.wireProtocol).trim();
   return rawValue.toLowerCase() === "openai" ? "openai" : "genai";
 }
 
@@ -251,13 +253,15 @@ export function providerEntries(
   return Object.entries(section.providers).map(([id, raw]) => {
     const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
     const env = engine === "agy" ? channelEnv(raw) : undefined;
-    const savedModels = providerModels(raw);
+    const savedModels = engine === "agy" ? providerModels(raw) : [];
     return {
       id,
       name: asString(o.name).trim() || id,
       remark: asString(o.remark),
-      baseUrl: asString(o.baseUrl) || (env ? asString(env.AGY_LLM_GATEWAY_URL) : ""),
-      apiKey: asString(o.apiKey) || (env ? asString(env.AGY_LLM_GATEWAY_API_KEY) : ""),
+      // For agy, match backend `channel_env` precedence (raw env > flat field)
+      // so editing remark alone never silently switches the active gateway.
+      baseUrl: (env ? asString(env.AGY_LLM_GATEWAY_URL).trim() : "") || asString(o.baseUrl),
+      apiKey: (env ? asString(env.AGY_LLM_GATEWAY_API_KEY).trim() : "") || asString(o.apiKey),
       model: providerModel(engine, raw),
       wireProtocol: engine === "agy" ? agyWireProtocol(raw) : undefined,
       models: savedModels.length > 0 ? savedModels : undefined,

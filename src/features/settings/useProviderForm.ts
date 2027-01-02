@@ -265,6 +265,7 @@ function useModelFetch(
 ) {
   const { t } = useTranslation();
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetchSource, setFetchSource] = useState<"cli" | "http_fallback" | null>(null);
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState("");
   const request = useRef(0);
@@ -273,6 +274,7 @@ function useModelFetch(
   const resetFetch = useCallback(() => {
     request.current++;
     setFetchedModels([]);
+    setFetchSource(null);
     setFetchError("");
     setFetching(false);
   }, []);
@@ -290,13 +292,15 @@ function useModelFetch(
     }
     setFetching(true);
     setFetchError("");
+    setFetchSource(null);
     try {
       const result =
         engine === "agy"
           ? await ipc.fetchProviderModels(baseUrl, apiKey, engine, wireProtocol)
-          : await ipc.fetchProviderModels(baseUrl, apiKey);
+          : await ipc.fetchProviderModels(baseUrl, apiKey, engine);
       if (id !== request.current) return;
       setFetchedModels(result.models);
+      setFetchSource(result.source ?? null);
       if (result.models.length > 0) {
         onFetchedRef.current(result.models);
       } else {
@@ -310,7 +314,7 @@ function useModelFetch(
       if (id === request.current) setFetching(false);
     }
   };
-  return { fetchedModels, fetching, fetchError, resetFetch, handleFetchModels };
+  return { fetchedModels, fetchSource, fetching, fetchError, resetFetch, handleFetchModels };
 }
 
 function canParseJson(text: string) {
@@ -364,6 +368,7 @@ export function useProviderForm({
           isAgy &&
           p.models === undefined &&
           ((p.baseUrl !== undefined && p.baseUrl.trim() !== v.baseUrl.trim()) ||
+            (p.apiKey !== undefined && p.apiKey.trim() !== v.apiKey.trim()) ||
             (p.wireProtocol !== undefined && p.wireProtocol !== v.wireProtocol))
         ) {
           next.models = [];
@@ -412,7 +417,7 @@ export function useProviderForm({
     authValid;
 
   const submit = () => {
-    if (!valid) return;
+    if (!valid || models.fetching) return;
     onSubmit(submissionValue(isCodex, value));
   };
 

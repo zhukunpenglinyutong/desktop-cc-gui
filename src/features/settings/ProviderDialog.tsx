@@ -58,6 +58,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel, bus
   return (
     <ModalShell
       onClose={onCancel}
+      label={title}
       className="max-h-[calc(100vh-48px)] w-[560px] max-w-[calc(100vw-32px)] overflow-y-auto p-6"
     >
       <div className="flex items-start justify-between gap-4">
@@ -88,7 +89,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel, bus
           <Button variant="secondary" size="small" onClick={onCancel}>
             {t("common.cancel")}
           </Button>
-          <Button type="submit" size="small" disabled={busy || !form.valid}>
+          <Button type="submit" size="small" disabled={busy || form.fetching || !form.valid}>
             {t("common.confirm")}
           </Button>
         </div>

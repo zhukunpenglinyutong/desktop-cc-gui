@@ -112,26 +112,61 @@ impl ProbeState {
     }
 }
 
-/// Per-engine single-flight lock: concurrent `list_engine_models` / plugin
+/// Per-slot single-flight lock: concurrent `list_engine_models` / plugin
 /// catalog calls on a cold or expired cache coalesce onto one CLI spawn instead
 /// of launching N parallel `omp.exe` processes that fight over SQLite locks.
+/// `agy` keys its slot by channel cache key (`agy:<cache_key>`) so split panes
+/// querying different channels run and cache independently.
 #[derive(Default)]
 struct LocalProbe {
     gate: tokio::sync::Mutex<()>,
     state: parking_lot::Mutex<ProbeState>,
 }
 
-fn local_probe(engine: &str) -> Arc<LocalProbe> {
-    static ENGINES: LazyLock<parking_lot::Mutex<HashMap<String, Arc<LocalProbe>>>> =
-        LazyLock::new(Default::default);
-    let mut engines = ENGINES.lock();
-    if let Some(slot) = engines.get(engine) {
-        return Arc::clone(slot);
+const MAX_SCOPED_SLOTS: usize = 32;
+
+static ENGINES: LazyLock<parking_lot::Mutex<HashMap<String, Arc<LocalProbe>>>> =
+    LazyLock::new(Default::default);
+
+fn probe_slot_key(engine: &str, cache_key: &str) -> String {
+    if engine == "agy" {
+        format!("agy:{cache_key}")
+    } else {
+        engine.to_string()
     }
-    engines.entry(engine.to_string()).or_default().clone()
 }
 
-fn agy_channel_cache_fingerprint(channel_env: Option<&HashMap<String, String>>) -> String {
+fn local_probe(slot_key: &str) -> Arc<LocalProbe> {
+    let mut engines = ENGINES.lock();
+    if let Some(slot) = engines.get(slot_key) {
+        return Arc::clone(slot);
+    }
+    if slot_key.starts_with("agy:") {
+        let agy_count = engines.keys().filter(|k| k.starts_with("agy:")).count();
+        if agy_count >= MAX_SCOPED_SLOTS {
+            // Reclaim idle expired agy channel slots before adding a new one.
+            let stale: Vec<String> = engines
+                .iter()
+                .filter(|(k, v)| {
+                    k.starts_with("agy:")
+                        && Arc::strong_count(v) == 1
+                        && v.state
+                            .lock()
+                            .cached
+                            .as_ref()
+                            .is_none_or(|c| c.cached_at.elapsed() >= c.ttl)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in stale {
+                engines.remove(&key);
+            }
+        }
+    }
+    engines.entry(slot_key.to_string()).or_default().clone()
+}
+
+pub(crate) fn agy_channel_cache_fingerprint(channel_env: Option<&HashMap<String, String>>) -> String {
     use sha2::{Digest, Sha256};
     let Some(env) = channel_env else {
         return "official".to_string();
@@ -179,7 +214,8 @@ fn engine_config_stamp(engine: &str) -> ConfigStamp {
 
 pub(super) fn read_cached_local_catalog(engine: &str, cache_key: &str) -> Option<EngineCatalog> {
     let stamp = engine_config_stamp(engine);
-    local_probe(engine)
+    let slot_key = probe_slot_key(engine, cache_key);
+    local_probe(&slot_key)
         .state
         .lock()
         .cached_catalog(cache_key, stamp)
@@ -191,7 +227,8 @@ pub(super) fn read_cached_local_catalog(engine: &str, cache_key: &str) -> Option
 /// past its TTL: a timed-out re-probe serves it instead of blanking the picker.
 pub(super) fn read_last_good_local_catalog(engine: &str, cache_key: &str) -> Option<EngineCatalog> {
     let stamp = engine_config_stamp(engine);
-    local_probe(engine)
+    let slot_key = probe_slot_key(engine, cache_key);
+    local_probe(&slot_key)
         .state
         .lock()
         .cached_catalog(cache_key, stamp)
@@ -199,11 +236,7 @@ pub(super) fn read_last_good_local_catalog(engine: &str, cache_key: &str) -> Opt
         .map(|entry| entry.catalog.clone())
 }
 
-/// Expire an engine's cached catalog without dropping it as the last good
-/// result (credential edits change which models pi/omp list, but leave the
-/// models-file fingerprint alone).
-pub(crate) fn invalidate_local_catalog(engine: &str) {
-    let slot = local_probe(engine);
+fn invalidate_slot(slot: &LocalProbe) {
     let mut state = slot.state.lock();
     state.generation = state.generation.wrapping_add(1);
     state.finished = None;
@@ -212,10 +245,58 @@ pub(crate) fn invalidate_local_catalog(engine: &str) {
     }
 }
 
+/// Expire an engine's cached catalog without dropping it as the last good
+/// result (credential edits change which models pi/omp list, but leave the
+/// models-file fingerprint alone).
+pub(crate) fn invalidate_local_catalog(engine: &str) {
+    if engine == "agy" {
+        let slots: Vec<Arc<LocalProbe>> = {
+            let engines = ENGINES.lock();
+            engines
+                .iter()
+                .filter(|(k, _)| k.as_str() == "agy" || k.starts_with("agy:"))
+                .map(|(_, v)| Arc::clone(v))
+                .collect()
+        };
+        for slot in slots {
+            invalidate_slot(&slot);
+        }
+        return;
+    }
+    let slot = local_probe(engine);
+    invalidate_slot(&slot);
+}
+
+/// Expire only the `agy` channel slots matching the given channel fingerprints
+/// so editing an unrelated backup channel never cancels an in-flight probe for
+/// another channel.
+pub(crate) fn invalidate_agy_catalog_fingerprints(fingerprints: &[String]) {
+    if fingerprints.is_empty() {
+        return;
+    }
+    let slots: Vec<Arc<LocalProbe>> = {
+        let engines = ENGINES.lock();
+        engines
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("agy:")
+                    && fingerprints
+                        .iter()
+                        .any(|fp| k.ends_with(&format!("@{fp}")))
+            })
+            .map(|(_, v)| Arc::clone(v))
+            .collect()
+    };
+    for slot in slots {
+        invalidate_slot(&slot);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn write_cached_local_catalog(engine: &str, cache_key: String, catalog: &EngineCatalog) {
     let stamp = engine_config_stamp(engine);
-    local_probe(engine).state.lock().cached = Some(CachedLocalCatalog {
+    let slot_key = probe_slot_key(engine, &cache_key);
+    local_probe(&slot_key).state.lock().cached = Some(CachedLocalCatalog {
         cache_key,
         config_stamp: stamp,
         catalog: catalog.clone(),
@@ -241,7 +322,8 @@ where
         }
     }
     let queued_at = std::time::Instant::now();
-    let slot = local_probe(engine);
+    let slot_key = probe_slot_key(engine, cache_key);
+    let slot = local_probe(&slot_key);
     let _probe_guard = slot.gate.lock().await;
     if !force {
         if let Some(cached) = read_cached_local_catalog(engine, cache_key) {

@@ -28,6 +28,11 @@ export interface CcSwitchImportResult {
 export interface ProviderModelList {
   models: string[];
   endpoint: string;
+  /** For `agy`, distinguishes CLI-verified discovery (`"cli"`) from direct
+   *  HTTP fallback (`"http_fallback"`). */
+  source?: "cli" | "http_fallback";
+  /** Machine-readable reason when `source === "http_fallback"`. */
+  fallbackReason?: string;
 }
 
 export interface WorkspaceGroup {

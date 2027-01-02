@@ -209,6 +209,34 @@ pub(crate) fn normalize_agy_wire_protocol(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Normalize an `agy` gateway base URL for its wire protocol while preserving
+/// any proxy path prefix.
+///
+/// `agy` CLI recognizes `/v1beta` for GenAI and `/v1` for OpenAI, but when a
+/// GenAI channel URL ends with `/v1` (e.g. `https://gw.example/proxy/v1`), the
+/// CLI appends `/v1beta/...` onto `/v1` and hits `/proxy/v1/v1beta/...` (404).
+/// Stripping a trailing `/v1` segment for GenAI keeps model fetching, CLI chat
+/// turns, and background memory review aligned on the exact same endpoint.
+pub(crate) fn normalize_agy_gateway_url(base_url: &str, wire_protocol: Option<&str>) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let proto = wire_protocol
+        .and_then(normalize_agy_wire_protocol)
+        .unwrap_or("genai");
+    if proto == "genai" {
+        if trimmed.len() >= 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case("/v1") {
+            let stripped = trimmed[..trimmed.len() - 3].trim_end_matches('/');
+            // Keep bare scheme-only inputs untouched; strip only when a host/prefix remains.
+            if !stripped.is_empty() && !stripped.ends_with(":/") {
+                return stripped.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub(crate) fn agy_wire_protocol(provider: &Value) -> Option<&'static str> {
     channel_env_maps(provider)
         .find_map(|map| {
@@ -219,6 +247,27 @@ pub(crate) fn agy_wire_protocol(provider: &Value) -> Option<&'static str> {
             non_empty_str(provider.get("wireProtocol"))
                 .and_then(|value| normalize_agy_wire_protocol(&value))
         })
+}
+
+/// Effective `agy` gateway field matching `channel_env("agy", provider)`:
+/// `settingsConfig.env` > `env` > flat top-level field.
+pub(crate) fn agy_effective_field(provider: &Value, field: &str) -> Option<String> {
+    let env_key = match field {
+        "baseUrl" => Some("AGY_LLM_GATEWAY_URL"),
+        "apiKey" => Some("AGY_LLM_GATEWAY_API_KEY"),
+        _ => None,
+    };
+    if let Some(var) = env_key {
+        if let Some(v) = channel_env_maps(provider).find_map(|map| non_empty_str(map.get(var))) {
+            return Some(v);
+        }
+    }
+    non_empty_str(provider.get(field))
+}
+
+/// Channel-configured default model for `agy` (flat `model` field).
+pub(crate) fn agy_channel_model(provider: &Value) -> Option<String> {
+    non_empty_str(provider.get("model"))
 }
 
 /// Merge comma-separated `AGY_LLM_GATEWAY_EXTRA_MODELS` with additional model
@@ -249,22 +298,24 @@ where
 }
 
 fn apply_agy_gateway(provider: &Value, out: &mut HashMap<String, String>) {
-    // `agy` rejects mixed-case protocol values (e.g. "OpenAI" exits 1), so
-    // normalize both raw env and flat `wireProtocol`.
-    if let Some(existing) = out.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL").cloned() {
-        if let Some(normalized) = normalize_agy_wire_protocol(&existing) {
-            out.insert(
-                "AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(),
-                normalized.to_string(),
-            );
+    // `agy` rejects mixed-case or unknown protocol values (e.g. "OpenAI" or
+    // "bogus" exits 1), so normalize raw env first, drop invalid values, and
+    // fall back to flat `wireProtocol` just like `agy_wire_protocol`.
+    let raw_proto = out
+        .remove("AGY_LLM_GATEWAY_WIRE_PROTOCOL")
+        .and_then(|existing| normalize_agy_wire_protocol(&existing));
+    let effective_proto = raw_proto.or_else(|| {
+        non_empty_str(provider.get("wireProtocol"))
+            .and_then(|value| normalize_agy_wire_protocol(&value))
+    });
+    if let Some(proto) = effective_proto {
+        out.insert("AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(), proto.to_string());
+    }
+    if let Some(url) = out.get("AGY_LLM_GATEWAY_URL").cloned() {
+        let normalized = normalize_agy_gateway_url(&url, effective_proto);
+        if !normalized.is_empty() {
+            out.insert("AGY_LLM_GATEWAY_URL".to_string(), normalized);
         }
-    } else if let Some(proto) = non_empty_str(provider.get("wireProtocol"))
-        .and_then(|value| normalize_agy_wire_protocol(&value))
-    {
-        out.insert(
-            "AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(),
-            proto.to_string(),
-        );
     }
     if !out.contains_key("AGY_LLM_GATEWAY_URL") && !out.contains_key("AGY_LLM_GATEWAY_EXTRA_MODELS")
     {

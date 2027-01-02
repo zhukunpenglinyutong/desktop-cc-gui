@@ -264,7 +264,8 @@ fn channel_env_agy_maps_gateway_fields_and_merges_extra_models() {
     let probe = safe_provider_probe_config("agy", &raw_override);
     assert_eq!(probe.wire_protocol.as_deref(), Some("genai"));
 
-    // Invalid wireProtocol values are ignored rather than injected verbatim.
+    // Invalid wireProtocol values are ignored rather than injected verbatim,
+    // including when written in raw `env` (and valid flat wireProtocol still takes effect).
     let invalid_proto = serde_json::json!({
         "baseUrl": "https://gateway.example",
         "apiKey": "sk-agy",
@@ -272,4 +273,128 @@ fn channel_env_agy_maps_gateway_fields_and_merges_extra_models() {
     });
     let env = channel_env("agy", &invalid_proto).unwrap();
     assert!(!env.contains_key("AGY_LLM_GATEWAY_WIRE_PROTOCOL"));
+
+    let invalid_raw_env_proto = serde_json::json!({
+        "baseUrl": "https://gateway.example/proxy/V1",
+        "apiKey": "sk-agy",
+        "wireProtocol": "genai",
+        "env": {
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "bogus",
+        }
+    });
+    let env = channel_env("agy", &invalid_raw_env_proto).unwrap();
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL").map(String::as_str),
+        Some("genai")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+        Some("https://gateway.example/proxy")
+    );
+
+    let invalid_raw_only = serde_json::json!({
+        "baseUrl": "https://gateway.example",
+        "apiKey": "sk-agy",
+        "env": {
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "bogus",
+        }
+    });
+    let env = channel_env("agy", &invalid_raw_only).unwrap();
+    assert!(!env.contains_key("AGY_LLM_GATEWAY_WIRE_PROTOCOL"));
+}
+
+#[test]
+fn channel_env_agy_normalizes_genai_v1_url_unifies_precedence_and_scopes_saved_models() {
+    // GenAI (explicit or default) strips trailing `/v1` while keeping proxy prefix;
+    // OpenAI keeps `/v1` verbatim (minus trailing slash).
+    let genai_v1 = serde_json::json!({
+        "baseUrl": "https://gw.example/proxy/v1/",
+        "apiKey": "sk-g",
+        "wireProtocol": "genai",
+    });
+    let env = channel_env("agy", &genai_v1).unwrap();
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+        Some("https://gw.example/proxy")
+    );
+    let genai_root_v1 = serde_json::json!({
+        "baseUrl": "https://gw.example/v1",
+        "apiKey": "sk-g",
+    });
+    assert_eq!(
+        channel_env("agy", &genai_root_v1)
+            .unwrap()
+            .get("AGY_LLM_GATEWAY_URL")
+            .map(String::as_str),
+        Some("https://gw.example")
+    );
+    let genai_v1beta = serde_json::json!({
+        "baseUrl": "https://gw.example/v1beta/",
+        "apiKey": "sk-g",
+        "wireProtocol": "genai",
+    });
+    assert_eq!(
+        channel_env("agy", &genai_v1beta)
+            .unwrap()
+            .get("AGY_LLM_GATEWAY_URL")
+            .map(String::as_str),
+        Some("https://gw.example/v1beta")
+    );
+    let openai_v1 = serde_json::json!({
+        "baseUrl": "https://gw.example/v1/",
+        "apiKey": "sk-o",
+        "wireProtocol": "openai",
+    });
+    assert_eq!(
+        channel_env("agy", &openai_v1)
+            .unwrap()
+            .get("AGY_LLM_GATEWAY_URL")
+            .map(String::as_str),
+        Some("https://gw.example/v1")
+    );
+
+    // `settingsConfig.env` > `env` > flat fields must match across both
+    // `channel_env` and `safe_provider_probe_config`.
+    let mixed = serde_json::json!({
+        "baseUrl": "https://flat.example/v1",
+        "apiKey": "sk-flat",
+        "wireProtocol": "openai",
+        "env": {
+            "AGY_LLM_GATEWAY_URL": "https://env.example/v1",
+            "AGY_LLM_GATEWAY_API_KEY": "sk-env",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "openai",
+        },
+        "settingsConfig": {
+            "env": {
+                "AGY_LLM_GATEWAY_URL": "https://nested.example/proxy/v1",
+                "AGY_LLM_GATEWAY_API_KEY": "sk-nested",
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "GenAI",
+            }
+        }
+    });
+    let env = channel_env("agy", &mixed).unwrap();
+    let probe = safe_provider_probe_config("agy", &mixed);
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+        Some("https://nested.example/proxy")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_API_KEY").map(String::as_str),
+        Some("sk-nested")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL").map(String::as_str),
+        Some("genai")
+    );
+    assert_eq!(probe.base_url.as_deref(), Some("https://nested.example/proxy"));
+    assert_eq!(probe.api_key.as_deref(), Some("sk-nested"));
+    assert_eq!(probe.wire_protocol.as_deref(), Some("genai"));
+
+    // Non-agy engines must ignore `models[]` in probe config.
+    let kimi = serde_json::json!({
+        "baseUrl": "https://api.moonshot.cn/v1",
+        "apiKey": "sk-kimi",
+        "models": ["kimi-k2"],
+    });
+    assert!(safe_provider_probe_config("kimi", &kimi).saved_models.is_empty());
 }

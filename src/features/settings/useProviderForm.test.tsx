@@ -36,6 +36,7 @@ describe("provider models", () => {
       if (outcome === "success") pending.resolve({ models: ["stale"] });
       else pending.reject(new Error("obsolete"));
     });
+    expect(fetchModels).toHaveBeenLastCalledWith(form.value.baseUrl, form.value.apiKey, "claude");
     expect(form.fetchedModels).toEqual(["current"]);
     expect(form.fetchError).toBe("");
     expect(form.fetching).toBe(false);
@@ -125,5 +126,51 @@ describe("provider models", () => {
     expect(form.value.wireProtocol).toBe("openai");
     expect(form.value.models).toEqual(["deepseek-r1", "qwen3-coder"]);
     expect(form.availableModels).toEqual(["deepseek-r1", "qwen3-coder"]);
+  });
+
+  it("clears agy models on apiKey change, records fetchSource, and blocks submit while fetching", async () => {
+    const pending = Promise.withResolvers<{
+      models: string[];
+      endpoint: string;
+      source?: "cli" | "http_fallback";
+    }>();
+    fetchModels
+      .mockResolvedValueOnce({
+        models: ["gemini-2.5-pro"],
+        endpoint: "http://gw/v1beta/models",
+        source: "http_fallback",
+      })
+      .mockReturnValueOnce(pending.promise);
+
+    act(() => root.render(<Probe engine="agy" />));
+    act(() => form.patch({ name: "My GW", baseUrl: "https://gw.example", apiKey: "sk-1" }));
+    await act(async () => { await form.handleFetchModels(); });
+    expect(form.value.models).toEqual(["gemini-2.5-pro"]);
+    expect(form.fetchSource).toBe("http_fallback");
+
+    // Changing apiKey invalidates persisted models and fetchSource.
+    act(() => form.patch({ apiKey: "sk-2" }));
+    expect(form.value.models).toEqual([]);
+    expect(form.fetchSource).toBeNull();
+
+    // While a fetch is in flight, submit must be blocked so an empty models[]
+    // cannot be committed prematurely.
+    act(() => { void form.handleFetchModels(); });
+    expect(form.fetching).toBe(true);
+    act(() => form.submit());
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    await act(async () => {
+      pending.resolve({
+        models: ["deepseek-r1"],
+        endpoint: "agy models (genai)",
+        source: "cli",
+      });
+    });
+    expect(form.fetching).toBe(false);
+    expect(form.fetchSource).toBe("cli");
+    act(() => form.submit());
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0][0].models).toEqual(["deepseek-r1"]);
   });
 });

@@ -344,31 +344,40 @@ pub(crate) fn resolve_wire(
     } else {
         "openai"
     };
-    let base_url = pick(&[
-        "ANTHROPIC_BASE_URL",
-        "OPENAI_BASE_URL",
-        "KIMI_BASE_URL",
-        "XAI_API_BASE_URL",
-        "AGY_LLM_GATEWAY_URL",
-        "baseUrl",
-    ])
+    let base_url = if engine == "agy" {
+        // Use agy's own effective gateway env so residual keys from another
+        // engine (e.g. OPENAI_BASE_URL) in the same record never split review
+        // away from the gateway that chat actually uses.
+        from_env("AGY_LLM_GATEWAY_URL")
+    } else {
+        pick(&[
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "KIMI_BASE_URL",
+            "XAI_API_BASE_URL",
+            "baseUrl",
+        ])
+    }
     .ok_or_else(|| "channel has no base URL".to_string())?;
-    let api_key = pick(&[
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "KIMI_API_KEY",
-        "XAI_API_KEY",
-        "AGY_LLM_GATEWAY_API_KEY",
-        "apiKey",
-    ])
+    let api_key = if engine == "agy" {
+        from_env("AGY_LLM_GATEWAY_API_KEY")
+    } else {
+        pick(&[
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "KIMI_API_KEY",
+            "XAI_API_KEY",
+            "apiKey",
+        ])
+    }
     .ok_or_else(|| "channel has no API key".to_string())?;
     // Claude 渠道的会话模型常是别名（opus/sonnet/…），直接拿它发 HTTP 会被
     // 渠道当成未知模型；复用 spawn 的解析（槽位映射 + `[1m]` 去掉——那是 CLI
     // 的 beta 约定，不是模型 id）。
     // "default" 是界面上的「渠道默认」，不是模型 id。
     let session_model = non_empty(session_model).filter(|model| model != "default");
-    let first_saved_model = || {
+    let first_agy_saved_model = || {
         provider
             .get("models")
             .and_then(Value::as_array)
@@ -387,12 +396,15 @@ pub(crate) fn resolve_wire(
         .or_else(|| from_env("ANTHROPIC_DEFAULT_SONNET_MODEL"))
         .or_else(|| from_env("ANTHROPIC_DEFAULT_HAIKU_MODEL"))
         .or_else(|| from_json("model"))
+    } else if engine == "agy" {
+        session_model
+            .or_else(|| from_json("model"))
+            .or_else(first_agy_saved_model)
     } else {
         session_model
             .or_else(|| from_json("model"))
             .or_else(|| from_env("ANTHROPIC_MODEL"))
             .or_else(|| from_env("KIMI_MODEL_NAME"))
-            .or_else(first_saved_model)
     }
     .map(|model| model.strip_suffix("[1m]").unwrap_or(&model).to_string())
     .ok_or_else(|| "channel has no model".to_string())?;
@@ -415,6 +427,8 @@ fn request_urls(wire: &Wire) -> Vec<String> {
         }
     }
     if wire.kind == "genai" {
+        let normalized =
+            crate::provider_files::normalize_agy_gateway_url(&base, Some("genai"));
         let model = wire
             .model
             .trim()
@@ -422,17 +436,11 @@ fn request_urls(wire: &Wire) -> Vec<String> {
             .unwrap_or(wire.model.trim());
         let suffix = format!("/models/{model}:generateContent");
         let mut urls: Vec<String> = Vec::new();
-        if base.ends_with("/v1beta") {
-            push_unique(&mut urls, format!("{base}{suffix}"));
-        } else if let Some(stripped) = base.strip_suffix("/v1") {
-            let stripped = stripped.trim_end_matches('/');
-            if !stripped.is_empty() {
-                push_unique(&mut urls, format!("{stripped}/v1beta{suffix}"));
-            }
-            push_unique(&mut urls, format!("{base}{suffix}"));
+        if normalized.to_ascii_lowercase().ends_with("/v1beta") {
+            push_unique(&mut urls, format!("{normalized}{suffix}"));
         } else {
-            push_unique(&mut urls, format!("{base}/v1beta{suffix}"));
-            push_unique(&mut urls, format!("{base}{suffix}"));
+            push_unique(&mut urls, format!("{normalized}/v1beta{suffix}"));
+            push_unique(&mut urls, format!("{normalized}{suffix}"));
         }
         return urls;
     }
@@ -589,8 +597,18 @@ async fn call_channel(wire: &Wire, prompt: &str) -> Result<String, String> {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            last_error = Some(format!("{url}: {}", error_excerpt(status.as_u16(), &body)));
-            continue;
+            let err = format!("{url}: {}", error_excerpt(status.as_u16(), &body));
+            // Only try fallback candidate paths when the server explicitly
+            // reports a path/method mismatch (404/405). Auth/rate-limit/server
+            // errors (401/403/400/429/5xx) must be preserved instead of being
+            // masked by a 404 on a fallback path.
+            if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                last_error = Some(err);
+                continue;
+            }
+            return Err(err);
         }
         let Ok(value) = serde_json::from_str::<Value>(&body) else {
             last_error = Some(format!("{url}: reply was not JSON"));

@@ -20,6 +20,7 @@ vi.mock("@/lib/ipc", () => ({
     dshHostStatus: vi.fn(async () => ({ running: false, installed: false })),
     getOmpWorkspaceExtensions: vi.fn(),
     setOmpWorkspaceExtensions: vi.fn(),
+    fetchProviderModels: vi.fn(),
   },
 }));
 // The auth section owns its own ipc state; CliConfigBody only places it.
@@ -458,7 +459,8 @@ describe("Antigravity (agy) gateway channel UI", () => {
     expect(container.textContent).toContain("OpenAI");
   });
 
-  it("renders agy wire protocol selector in ProviderDialog and switches selection", async () => {
+  it("renders agy wire protocol selector in ProviderDialog, sets dialog aria-label, and switches selection", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const onSubmit = vi.fn();
     await act(async () =>
       root!.render(
@@ -482,6 +484,14 @@ describe("Antigravity (agy) gateway channel UI", () => {
         />,
       ),
     );
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute("aria-label")).toBe("Add agy");
+    const titleWarnings = warnSpy.mock.calls.filter((args) =>
+      String(args[0] ?? "").includes("aria-label"),
+    );
+    expect(titleWarnings).toHaveLength(0);
+    warnSpy.mockRestore();
+
     const buttons = Array.from(document.querySelectorAll("button"));
     const genaiBtn = buttons.find((b) =>
       b.textContent?.includes(i18n.t("settings.cliWireProtocolGenai")),
@@ -506,5 +516,60 @@ describe("Antigravity (agy) gateway channel UI", () => {
       wireProtocol: "openai",
       models: [],
     });
+  });
+
+  it("disables confirm while fetching models and renders http_fallback warning", async () => {
+    const pending = Promise.withResolvers<{
+      models: string[];
+      endpoint: string;
+      source?: "cli" | "http_fallback";
+    }>();
+    vi.mocked(ipc.fetchProviderModels).mockReturnValueOnce(pending.promise);
+
+    await act(async () =>
+      root!.render(
+        <ProviderDialog
+          engine="agy"
+          title="Add agy"
+          initial={{
+            name: "GW",
+            remark: "",
+            baseUrl: "https://gw.example",
+            apiKey: "sk-1",
+            model: "",
+            settingsJson: "",
+            configToml: "",
+            authJson: "",
+            wireProtocol: "genai",
+            models: [],
+          }}
+          onSubmit={vi.fn()}
+          onCancel={() => {}}
+        />,
+      ),
+    );
+
+    const findButton = (text: string) =>
+      Array.from(document.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === text,
+      )!;
+    const fetchBtn = findButton(i18n.t("settings.cliFetchModels"));
+    const confirmBtn = findButton(i18n.t("common.confirm"));
+    expect(confirmBtn.disabled).toBe(false);
+
+    await act(async () => fetchBtn.click());
+    expect(confirmBtn.disabled).toBe(true);
+
+    await act(async () => {
+      pending.resolve({
+        models: ["gemini-2.5-pro"],
+        endpoint: "https://gw.example/v1beta/models",
+        source: "http_fallback",
+      });
+    });
+    expect(confirmBtn.disabled).toBe(false);
+    expect(document.body.textContent).toContain(
+      i18n.t("settings.cliFetchModelsHttpFallback"),
+    );
   });
 });

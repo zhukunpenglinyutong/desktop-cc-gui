@@ -297,3 +297,128 @@ fn agy_cache_key_tracks_active_channel_and_channel_mutation_invalidates_cache() 
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn agy_scoped_cache_isolates_channels_and_unrelated_edit_preserves_inflight_probe() {
+    let _lock = crate::paths::HOME_ENV_LOCK.lock();
+    let dir = std::env::temp_dir().join(format!(
+        "ccgui-next-agy-scoped-cache-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prev_home = std::env::var_os("HOME");
+    let prev_profile = std::env::var_os("USERPROFILE");
+    std::env::set_var("HOME", &dir);
+    std::env::set_var("USERPROFILE", &dir);
+    crate::paths::ensure_dirs().unwrap();
+
+    crate::config::mutate_section_unlocked("agy", |section| {
+        section.providers.insert(
+            "gw-a".to_string(),
+            serde_json::json!({
+                "baseUrl": "https://a.example",
+                "apiKey": "sk-a",
+                "wireProtocol": "openai",
+            }),
+        );
+        section.providers.insert(
+            "gw-b".to_string(),
+            serde_json::json!({
+                "baseUrl": "https://b.example",
+                "apiKey": "sk-b",
+                "wireProtocol": "genai",
+            }),
+        );
+        section.current = Some("gw-a".to_string());
+        Ok(())
+    })
+    .unwrap();
+
+    let settings = crate::settings::AppSettings::default();
+    let env_a = crate::config::resolve_provider_env("agy", Some("gw-a")).unwrap();
+    let env_b = crate::config::resolve_provider_env("agy", Some("gw-b")).unwrap();
+    let key_a = local_catalog_cache_key(&settings, "agy", "agy", Some(&env_a));
+    let key_b = local_catalog_cache_key(&settings, "agy", "agy", Some(&env_b));
+    assert_ne!(key_a, key_b);
+
+    // Channel A and channel B coexist in separate cache slots.
+    let cat_b = EngineCatalog::authoritative(vec![EngineModel {
+        id: "model-b".to_string(),
+        name: None,
+        description: None,
+        provider: "google".to_string(),
+        context_window: None,
+    }]);
+    write_cached_local_catalog("agy", key_b.clone(), &cat_b);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let key_a_clone = key_a.clone();
+    let probe_a = tokio::spawn(async move {
+        resolve_local_catalog_with("agy", &key_a_clone, false, |_| async move {
+            started_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            Ok(ProbedCatalog {
+                catalog: EngineCatalog::authoritative(vec![EngineModel {
+                    id: "model-a".to_string(),
+                    name: None,
+                    description: None,
+                    provider: "deepseek".to_string(),
+                    context_window: None,
+                }]),
+                ttl: Some(LOCAL_CATALOG_TTL),
+                from_probe: true,
+            })
+        })
+        .await
+    });
+
+    started_rx.await.unwrap();
+    // Editing unrelated standby channel B must invalidate B only, NOT A's in-flight probe.
+    crate::config::mutate_section_unlocked("agy", |section| {
+        section.providers.insert(
+            "gw-b".to_string(),
+            serde_json::json!({
+                "baseUrl": "https://b2.example",
+                "apiKey": "sk-b",
+                "wireProtocol": "genai",
+            }),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(read_cached_local_catalog("agy", &key_b).is_none());
+
+    resume_tx.send(()).unwrap();
+    let result_a = probe_a.await.unwrap().expect("channel A probe must not be invalidated by editing B");
+    assert_eq!(result_a.models[0].id, "model-a");
+    assert_eq!(
+        read_cached_local_catalog("agy", &key_a).unwrap().models[0].id,
+        "model-a"
+    );
+
+    // Editing channel A itself does invalidate A's slot.
+    crate::config::mutate_section_unlocked("agy", |section| {
+        section.providers.insert(
+            "gw-a".to_string(),
+            serde_json::json!({
+                "baseUrl": "https://a.example",
+                "apiKey": "sk-a-rotated",
+                "wireProtocol": "openai",
+            }),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(read_cached_local_catalog("agy", &key_a).is_none());
+
+    match prev_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    match prev_profile {
+        Some(v) => std::env::set_var("USERPROFILE", v),
+        None => std::env::remove_var("USERPROFILE"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

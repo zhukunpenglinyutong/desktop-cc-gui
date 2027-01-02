@@ -16,6 +16,23 @@ pub(crate) const AGY_GATEWAY_ENV_KEYS: &[&str] = &[
     "AGY_LLM_GATEWAY_EXTRA_MODELS",
 ];
 
+/// Whether an `agy` model id accepts `--effort` on a custom gateway channel.
+///
+/// Verified against `agy 1.6.7`: in gateway mode, non-Gemini models (e.g.
+/// `deepseek-r1`, `qwen3-coder`, `gpt-4.1`, `claude-sonnet-4-6`) fail pre-flight
+/// with `--effort is not supported for model "..."`, whereas Gemini models
+/// without an explicit effort suffix accept `--effort`.
+pub(super) fn supports_gateway_effort(model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    if model_encodes_effort(model) {
+        return false;
+    }
+    let tail = model.rsplit('/').next().unwrap_or(model);
+    tail.to_ascii_lowercase().starts_with("gemini")
+}
+
 /// Apply an `agy` channel to the child command: drop inherited gateway vars
 /// absent from `channel_env` so shell state cannot leak across channels, and
 /// merge the turn's requested model into `AGY_LLM_GATEWAY_EXTRA_MODELS` so a
@@ -201,15 +218,26 @@ impl Engine for AgyEngine {
     }
 }
 
-/// `--effort` only when the request names one and the model slug does not
-/// already encode it (`gemini-3.8-flash-high`). The requested string is passed
-/// through unchanged.
+/// `--effort` only when the request names one, the model slug does not already
+/// encode it (`gemini-3.8-flash-high`), and the model family accepts it.
+/// Third-party relay models (e.g. `deepseek-r1`, `qwen*`, `glm-*`, `kimi-*`,
+/// `minimax-*`, `grok-*`) are rejected by `agy` before sending any request
+/// when `--effort` is passed.
 fn effort_flag<'a>(requested: Option<&'a str>, model: &str) -> Option<&'a str> {
     let effort = requested.map(str::trim).filter(|e| !e.is_empty())?;
     if model_encodes_effort(model) {
         return None;
     }
+    if !model.is_empty() && !supports_official_effort(model) {
+        return None;
+    }
     Some(effort)
+}
+
+fn supports_official_effort(model: &str) -> bool {
+    let tail = model.rsplit('/').next().unwrap_or(model);
+    let lower = tail.to_ascii_lowercase();
+    lower.starts_with("gemini") || lower.starts_with("claude") || lower.starts_with("gpt-oss")
 }
 
 fn model_encodes_effort(model: &str) -> bool {
@@ -462,6 +490,23 @@ mod tests {
                 "expected no redundant --effort for {slug}, args={args:?}"
             );
         }
+    }
+
+    #[test]
+    fn effort_gating_respects_official_and_gateway_models() {
+        assert!(supports_gateway_effort(Some("gemini-3.1-pro-preview")));
+        assert!(supports_gateway_effort(Some("gemini-2.5-pro")));
+        assert!(!supports_gateway_effort(Some("gemini-3.8-flash-high")));
+        assert!(!supports_gateway_effort(Some("deepseek-r1")));
+        assert!(!supports_gateway_effort(Some("claude-sonnet-4-6")));
+        assert!(!supports_gateway_effort(Some("gpt-4.1")));
+        assert!(!supports_gateway_effort(None));
+
+        // Direct build_command omits --effort for obvious third-party models.
+        let mut third_party = req(Some("auto"));
+        third_party.model = Some("deepseek-r1".into());
+        third_party.effort = Some("medium".into());
+        assert!(!argv(&third_party).contains(&"--effort".to_string()));
     }
 
     #[test]

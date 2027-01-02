@@ -139,6 +139,7 @@
 - **禁用引擎时暂停认证和主机探测**　禁用遮罩下不挂载 Pi、OMP、CodeBuddy 的认证区和 DSH 的主机区。Pi、OMP 的认证区只在打开页面或本区写入成功后读取凭据，窗口重新获得焦点时不读取。关闭或切换页面后，旧写入完成不得重新读凭据，旧请求不得覆盖当前引擎的结果。
 - **Pi 和 OMP 供应商编辑**　搜索或折叠隐藏密钥行时清除密钥草稿和明文显示状态。Pi 同一供应商已通过 OAuth 登录时，写入或删除 API Key 会被拒绝。保留订阅和错误原文，用户须先在 Pi 终端通过 `/logout` 登出对应账号。OMP 单独存储这两类凭据。官方配置的「编辑」在首次读取完成后再打开文件，后续刷新不重置正在输入的草稿。模型文件保存后须重新读取成功才允许再编辑。读取失败时保留错误提示，重新进入该页可重试。官方配置同时展示多个文件时，只写入已修改或首次创建的文件，避免误覆盖 CLI 更新的登录状态。见 `PiFamilyAuthSection.test.tsx`。
 - **CLI 配置写入**　路径、配置目录和自定义模型只有在设置读取成功后才可编辑，读取失败在对应行提示。自定义模型保存时以最新设置为准，读取失败不写入。渠道保存失败时在原弹窗保留草稿和错误供重试，重复提交只写入一次。旧弹窗的结果不得关闭新弹窗或把上一次的错误带到新草稿。更换预设、地址或密钥后忽略旧模型请求的结果。缺失的官方 JSON 文件以空对象起草，缺失的 TOML 文件保持空白。
+- **Antigravity (agy) 网关渠道与模型目录**　渠道弹窗提供「Antigravity 原生协议（GenAI /v1beta）」与「OpenAI 兼容协议（/v1）」切换，渠道行以徽标区分协议；旧配置同时含原始 `env` 与平铺字段时按实际生效值（`settingsConfig.env` > `env` > 平铺字段）回填，避免只改备注时静默切换网关。更换 API URL、API Key 或协议类型即清空旧拉取的模型清单；「拉取模型」进行中禁用保存，避免提交空清单。拉取优先通过 `agy models` 验证（成功后标示「已通过 agy CLI 验证」），CLI 不可用或仅返回离线备用清单时才回退直连 HTTP，并在模型计数下方以告警样式明确说明来源与 `Authorization: Bearer` / `x-goog-api-key` 兼容性限制。引擎停用时不启动进程也不发网络请求。聊天页按当前会话有效渠道（含单会话切换与分屏）隔离探测与缓存 `agy` 目录，仅编辑无关备用渠道不打断当前渠道探测；远程 WSL 工作区未确认本机前不把本地渠道模型写入全局默认，非权威离线备用目录不自动写死全局默认。弹窗向 `ModalShell` 传递可访问标题（`label={title}`）。实现：`ProviderDialog.tsx`、`ProviderFormSections.tsx`、`useProviderForm.ts`、`providers.ts`、`CliChannelRow.tsx`、`use-engine-models.ts`、`provider_models.rs`。
 - **CLI 更新确认**　关闭或重新请求更新计划后，迟到的旧计划不得再次打开弹窗或触发安装。同一计划连续确认只启动一次，进度区只保留当前任务最近 200 行输出。见 `useCliUpdateFlow.test.tsx`。
 - **编辑 CLI 官方配置**　仅桌面端已启用的引擎提供此入口。每次打开先列出实际文件路径，经用户确认后再读取。取消不读取文件。只保存改过的草稿，不能用空白模板覆盖期间新建的登录文件。若待写文件已被其他程序更改，提示冲突并保留草稿。
 - **读取本机 CLI 登录凭据前先征得同意**：插件经 `limits.read` 查询订阅限额时，宿主在读取任何凭据（Claude Code 的 macOS 钥匙串条目或 `.credentials.json`、Codex 的 `auth.json`）之前，由后端 `usage_limits::consent::require` 拒绝（`CredentialConsentRequired: ` 前缀），前端 `withCredentialConsent`（`src/lib/credential-consent.ts`）把它变成一次桌面确认框（`CredentialConsentDialogHost`）：逐项列出本机实际路径 / 钥匙串服务名与唯一发送目标（`api.anthropic.com` / `chatgpt.com`），说明插件拿不到凭据、不会修改或刷新；弹出时不聚焦「允许」（`ConfirmDialog` 的 `initialFocus="none"`：它由插件后台查询触发，可能正赶上用户在输入框里打字，误按回车不能等于授权）；并发查询只问一次，拒绝后本次运行不再弹出（插件轮询不能变成弹窗循环），同意写入 `<app home>/cli-credential-consent.json` 后重试原查询。插件详情页 `limits.read` 权限下显示当前状态：「允许」走同一确认框（先看清读取位置再授权），「撤销」立即生效并在本次运行内不再询问。Web 访问端没有同意路由，不弹框、原错误透传（同目录授权）。
@@ -559,7 +560,8 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | 插件重新加载 | `src/features/plugins/hub/PluginInstalledRow.tsx` | `useActionFeedback` | 成功后该行转为健康态、按钮消失 |
 | CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载时的自动探测同样转圈 → 对号。Codex 手动刷新会重查搜索目录并同步引擎列表，旧探测结果不得覆盖新路径 |
 | 刷新用量 | `src/components/application/agent-limits/agent-limits-card.tsx` | `useRunningFeedback(refreshing)` | 带文字标签的卡片按钮，图标区放反馈 |
-| 模型目录 | `src/components/application/ai-chat/engine-model-panel.tsx` | `useActionFeedback` | — |
+| 模型目录 | `src/components/application/ai-chat/engine-model-panel.tsx` | `useActionFeedback` | `agy` 按当前会话有效渠道（含单会话覆盖与分屏）隔离缓存与刷新，远端 WSL 工作区与本机渠道互不串扰 |
+| 渠道弹窗「拉取模型」 | `src/features/settings/ProviderFormSections.tsx`、`useProviderForm.ts` | 按钮禁用 + 「拉取中…」文案；拉取期间禁用保存；`agy` 区分 CLI 验证与 HTTP 回退告警 | `agy` 优先调用 `agy models`，不可用或离线回退时走 HTTP 回退（支持 GenAI 分页与 `generateContent` 过滤），引擎停用时后端拒绝执行 |
 | 浏览器刷新 | `src/features/browser/BrowserPane.tsx` | `useActionFeedback` | webview 无加载完成事件，对号 = 指令已下发 |
 | HTML 预览刷新 | `src/features/files/FileEditorHeader.tsx` | `useActionFeedback({ spin: true })` | 重挂载 iframe 重新读盘；iframe 同样没有可等待的加载完成事件，对号 = 指令已下发 |
 | 文件编码切换并重读 | `src/features/files/FileEditorHeader.tsx`、`EditorPane.tsx` | 编辑器内容区加载态 | 从磁盘原始字节按选择的 UTF-8 / GBK 重读；有未保存改动时禁用 |
@@ -598,6 +600,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v1.93 | 2027-01-02 | §3、§7 补充 Antigravity (agy) 网关协议选择、CLI 验证与 HTTP 回退提示区分、换 Key 清空清单、拉取中禁保存、停用拦截、按会话渠道隔离目录刷新及弹窗可访问标题（#1677）。 |
 | v1.92 | 2026-12-30 | §3 移除工作区选择页。新建会话优先沿用当前工作区，右键分组新建时仅使用组内目录。新建分组保留当前页面。 |
 | v1.91 | 2026-12-30 | §3 侧栏和设置页新建分组时，输入有效名称后失焦即创建，空白名称失焦取消。 |
 | v1.90 | 2026-12-30 | §3 简化工作区分组标题，取消组内额外缩进，空组展开后只显示一行操作或提示。 |

@@ -129,31 +129,42 @@ function ProxyPresetSection({ engine, form }: SectionProps) {
 /** 拉取模型 button plus its result/error readout; the fetched ids feed the
  *  shared datalist behind the model inputs. */
 function FetchModelsControl({ form }: { form: ProviderForm }) {
-  const { fetching, fetchError: error, fetchedModels } = form;
+  const { fetching, fetchError: error, fetchedModels, fetchSource } = form;
   const count = fetchedModels.length;
   const savedCount = form.value.models?.length ?? 0;
   const { t } = useTranslation();
   return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        onClick={() => void form.handleFetchModels()}
-        disabled={fetching || !form.value.baseUrl.trim()}
-        className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover disabled:opacity-50"
-      >
-        {fetching ? t("settings.cliFetchModelsLoading") : t("settings.cliFetchModels")}
-      </button>
-      {error ? (
-        <span className="text-body-2-regular text-text-error-primary">{error}</span>
-      ) : count > 0 ? (
-        <span className="text-body-2-regular text-text-tertiary">
-          {t("settings.cliFetchModelsCount", { count })}
-        </span>
-      ) : savedCount > 0 ? (
-        <span className="text-body-2-regular text-text-tertiary">
-          {t("settings.cliSavedModelsCount", { count: savedCount })}
-        </span>
-      ) : null}
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void form.handleFetchModels()}
+          disabled={fetching || !form.value.baseUrl.trim()}
+          className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover disabled:opacity-50"
+        >
+          {fetching ? t("settings.cliFetchModelsLoading") : t("settings.cliFetchModels")}
+        </button>
+        {error ? (
+          <span className="text-body-2-regular text-text-error-primary">{error}</span>
+        ) : count > 0 ? (
+          <span className="text-body-2-regular text-text-tertiary">
+            {t("settings.cliFetchModelsCount", { count })}
+            {fetchSource === "cli" ? ` · ${t("settings.cliFetchModelsCliVerified")}` : ""}
+          </span>
+        ) : savedCount > 0 ? (
+          <span className="text-body-2-regular text-text-tertiary">
+            {t("settings.cliSavedModelsCount", { count: savedCount })}
+          </span>
+        ) : null}
+      </div>
+      {!fetching && !error && count > 0 && fetchSource === "http_fallback" && (
+        <p
+          role="status"
+          className="rounded-lg border border-border-button-default bg-background-tertiary-warning px-2.5 py-1.5 text-body-2-regular text-text-warning-primary"
+        >
+          {t("settings.cliFetchModelsHttpFallback")}
+        </p>
+      )}
     </div>
   );
 }

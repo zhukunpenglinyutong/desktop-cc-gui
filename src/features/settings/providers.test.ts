@@ -128,4 +128,45 @@ describe("agy gateway helpers", () => {
       models: ["deepseek-r1", "claude-sonnet-4-6"],
     });
   });
+
+  it("matches backend precedence (settingsConfig.env > env > flat) and scopes models[] to agy", () => {
+    const raw = {
+      name: "Mixed",
+      baseUrl: "https://flat.example",
+      apiKey: "sk-flat",
+      wireProtocol: "openai",
+      env: {
+        AGY_LLM_GATEWAY_URL: "https://env.example",
+        AGY_LLM_GATEWAY_API_KEY: "sk-env",
+        AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+      },
+      settingsConfig: {
+        env: {
+          AGY_LLM_GATEWAY_URL: "https://nested.example",
+          AGY_LLM_GATEWAY_API_KEY: "sk-nested",
+          AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai",
+        },
+      },
+    };
+    expect(agyWireProtocol(raw)).toBe("genai");
+    const agyEntries = providerEntries("agy", { current: "m", providers: { m: raw } });
+    expect(agyEntries[0]).toMatchObject({
+      baseUrl: "https://nested.example",
+      apiKey: "sk-nested",
+      wireProtocol: "genai",
+    });
+
+    const kimiEntries = providerEntries("kimi", {
+      current: "k",
+      providers: {
+        k: {
+          name: "Kimi",
+          baseUrl: "https://api.moonshot.cn/v1",
+          apiKey: "sk-k",
+          models: ["kimi-k2"],
+        },
+      },
+    });
+    expect(kimiEntries[0].models).toBeUndefined();
+  });
 });

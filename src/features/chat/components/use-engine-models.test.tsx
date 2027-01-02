@@ -909,7 +909,7 @@ describe("agy gateway channels", () => {
     await settle();
 
     expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
-    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false);
+    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false, "gw-b");
     expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual([
       "gemini-2.5-pro",
       "from-probe-b",
@@ -932,32 +932,43 @@ describe("agy gateway channels", () => {
     expect(latest.catalogs.agy).toBeUndefined();
   });
 
-  it("keeps remote WSL agy catalog isolated when local agy channel changes", async () => {
+  it("keeps remote WSL agy catalog isolated and never pins local channel model before remote resolves", async () => {
     const initial = agyConfig({
       current: "gw-a",
       providers: {
-        "gw-a": { name: "GW A", baseUrl: "https://a.example", apiKey: "sk-a" },
+        "gw-a": {
+          name: "GW A",
+          baseUrl: "https://a.example",
+          apiKey: "sk-a",
+          model: "local-only-model",
+          models: ["local-only-model"],
+        },
       },
     });
+    const remoteProbe = Promise.withResolvers<EngineCatalog>();
     vi.mocked(ipc.getCliConfig).mockResolvedValue(initial);
-    vi.mocked(ipc.listEngineModels)
-      .mockResolvedValueOnce({
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(remoteProbe.promise);
+
+    const pinModels = vi.fn(async () => {});
+    engines = [engineInfo("agy", true)];
+    await render({ models: {}, pinModels, workspacePath: WS_REMOTE });
+    await settle();
+    // Before remote probe resolves, context is unresolved -> must NOT pin local channel model.
+    expect(pinModels).not.toHaveBeenCalled();
+
+    await act(async () => {
+      remoteProbe.resolve({
         authoritative: true,
         remote: true,
         models: [{ id: "remote-model", name: "Remote", provider: "google", contextWindow: null }],
-      })
-      .mockResolvedValueOnce({
-        authoritative: true,
-        remote: false,
-        models: [{ id: "local-official", name: "Local", provider: "google", contextWindow: null }],
       });
-
-    engines = [engineInfo("agy", true)];
-    await render({ models: {}, pinModels: noopPin, workspacePath: WS_REMOTE });
+    });
     await settle();
+    expect(pinModels).not.toHaveBeenCalled();
     expect(latest.catalogs.agy?.remote).toBe(true);
     expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["remote-model"]);
 
+    // Switching local agy channel must leave the remote workspace catalog untouched.
     vi.mocked(ipc.getCliConfig).mockResolvedValue({
       ...initial,
       agy: { ...initial.agy, current: "__local_settings_json__" },
@@ -969,9 +980,132 @@ describe("agy gateway channels", () => {
     });
     await settle();
 
-    // Local catalog was probed via "" (not WS_REMOTE), and remote workspace kept its own catalog.
-    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false);
     expect(latest.catalogs.agy?.remote).toBe(true);
     expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["remote-model"]);
+  });
+
+  it("isolates per-session agy channel override buckets and does not rewrite global default model", async () => {
+    const config = agyConfig({
+      current: "gw-a",
+      providers: {
+        "gw-a": {
+          name: "GW A",
+          baseUrl: "https://a.example",
+          apiKey: "sk-a",
+          wireProtocol: "openai",
+          models: ["model-a"],
+        },
+        "gw-b": {
+          name: "GW B",
+          baseUrl: "https://b.example",
+          apiKey: "sk-b",
+          wireProtocol: "genai",
+          models: ["model-b"],
+        },
+      },
+    });
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config);
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce({
+        authoritative: true,
+        models: [{ id: "probe-a", name: "Probe A", provider: "deepseek", contextWindow: null }],
+      })
+      .mockResolvedValueOnce({
+        authoritative: true,
+        models: [{ id: "probe-b", name: "Probe B", provider: "google", contextWindow: null }],
+      });
+
+    const pinModels = vi.fn(async () => {});
+    engines = [engineInfo("agy", true)];
+    await render({ models: { agy: "model-a" }, pinModels, providers: { agy: "gw-a" } });
+    await settle();
+    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false, "gw-a");
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["model-a", "probe-a"]);
+
+    // Switching this session to channel B probes B in its own bucket, hides A-only models,
+    // and never calls pinModels to overwrite global defaultModels.agy.
+    await render({ models: { agy: "model-a" }, pinModels, providers: { agy: "gw-b" } });
+    await settle();
+    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false, "gw-b");
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["model-b", "probe-b", "model-a"]);
+    expect(pinModels).not.toHaveBeenCalled();
+
+    // Switching back to channel A immediately reuses bucket A without an extra probe.
+    await render({ models: { agy: "model-a" }, pinModels, providers: { agy: "gw-a" } });
+    await settle();
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["model-a", "probe-a"]);
+  });
+
+  it("does not auto-pin non-authoritative agy fallback models and scopes models[] to agy only", async () => {
+    const config: CliConfig = {
+      ...agyConfig({
+        current: "gw-a",
+        providers: {
+          "gw-a": { name: "GW A", baseUrl: "https://a.example", apiKey: "sk-a" },
+        },
+      }),
+      kimi: {
+        current: "k",
+        providers: {
+          k: {
+            name: "Kimi",
+            baseUrl: "https://api.moonshot.cn/v1",
+            apiKey: "sk-k",
+            models: ["kimi-should-stay-hidden"],
+          },
+        },
+      },
+    };
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(config);
+    vi.mocked(ipc.listEngineModels).mockImplementation(async (engine) =>
+      engine === "agy"
+        ? {
+            authoritative: false,
+            models: [{ id: "gemini-3.8-flash-high", name: "Fallback", provider: "google", contextWindow: null }],
+          }
+        : { authoritative: false, models: [] },
+    );
+
+    const pinModels = vi.fn(async () => {});
+    engines = [engineInfo("agy", true), engineInfo("kimi", true)];
+    await render({ models: {}, pinModels });
+    await settle();
+
+    expect(pinModels).not.toHaveBeenCalled();
+    expect(latest.modelsByEngine.kimi.map((m) => m.id)).toEqual([]);
+  });
+
+  it("waits for initial cliConfig before probing agy and retries once on invalidated-during-probe", async () => {
+    const initialConfig = Promise.withResolvers<CliConfig>();
+    const configB = agyConfig({
+      current: "gw-b",
+      providers: {
+        "gw-b": { name: "GW B", baseUrl: "https://b.example", apiKey: "sk-b" },
+      },
+    });
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(initialConfig.promise);
+    vi.mocked(ipc.listEngineModels)
+      .mockRejectedValueOnce(new Error("local catalog for agy was invalidated during probe"))
+      .mockResolvedValueOnce({
+        authoritative: true,
+        models: [{ id: "fresh-b", name: "Fresh B", provider: "google", contextWindow: null }],
+      });
+
+    engines = [engineInfo("agy", true)];
+    await render({ models: {}, pinModels: noopPin });
+    await settle();
+    // Before cliConfig lands, agy must not probe with an unknown channel.
+    expect(ipc.listEngineModels).not.toHaveBeenCalled();
+
+    await act(async () => {
+      initialConfig.resolve(configB);
+    });
+    await settle();
+
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    expect(ipc.listEngineModels).toHaveBeenNthCalledWith(1, "agy", undefined, false, "gw-b");
+    expect(ipc.listEngineModels).toHaveBeenNthCalledWith(2, "agy", undefined, false, "gw-b");
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["fresh-b"]);
   });
 });
