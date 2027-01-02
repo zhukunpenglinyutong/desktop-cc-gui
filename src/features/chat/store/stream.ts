@@ -1,5 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
+import type { EngineEventPayload } from "@/lib/events";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
@@ -42,6 +43,8 @@ export interface SessionState {
   subagentHistory: Message[];
   nextBefore: number | null;
   loading: boolean;
+  /** False while an observer only has live rows for a previously unopened session. */
+  historyLoaded?: boolean;
   /** Ownership of an explicit history reload; live updates retain it until completion. */
   historyReloadId?: number;
   /** First-page/pagination read still owned by this particular cached entry. */
@@ -56,6 +59,7 @@ export interface SessionState {
   streaming: boolean;
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
+  resumedTurn?: { runId: string; seq: number; request?: string };
   /** Epoch ms when the current streaming turn began; drives the tail
    * indicator's elapsed timer so it survives the indicator's unmount/remount
    * cycle (idle ↔ growing) instead of restarting from 0 every pause. */
@@ -255,7 +259,27 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
+export const settledRuns = new Map<string, {
+  kind: "done" | "error";
+  recovered?: boolean;
+  evictedKey?: string;
+  error?: string;
+  sessionId?: string;
+  observed?: { key: string; request: string; seq: number; workspacePath?: string };
+}>();
+
+export const observedRuns = new Map<string, {
+  request: string;
+  prompt?: EngineEventPayload["remotePrompt"];
+  localRow?: Message;
+  workspacePath?: string;
+  model?: string | null;
+  effort?: string | null;
+  turn?: number;
+  startedAt: number;
+  responseCheck?: SessionState["responseCheck"];
+  overlapping: boolean;
+}>();
 
 // An older backend may allocate a different id after the user has already
 // stopped the pending launch. There may no longer be a session to mark.
@@ -301,6 +325,7 @@ export function touchRun(runId: string) {
 /** Forget a settled run (its routing entry is dropped by the settling path). */
 export function untrackRun(runId: string) {
   runActivity.delete(runId);
+  observedRuns.delete(runId);
 }
 
 /** Runs silent past the TTL. One whose routing is already gone has nothing
@@ -311,7 +336,7 @@ function staleRuns(): Array<[string, string]> {
   for (const [runId, seenAt] of runActivity) {
     if (now - seenAt < RUN_ORPHAN_TTL_MS) continue;
     const key = runRouting.get(runId);
-    if (key === undefined) runActivity.delete(runId);
+    if (key === undefined) untrackRun(runId);
     else stale.push([runId, key]);
   }
   return stale;
@@ -352,7 +377,14 @@ export function trackUnackedSend(key: string, runId: string): () => void {
   noteSessionActivity(key);
   return () => {
     unackedSends.delete(entry);
+    if (!runRouting.has(runId) && observedRuns.get(runId)?.localRow) observedRuns.delete(runId);
   };
+}
+
+export function preparingRun(key: string) {
+  for (const send of unackedSends) {
+    if (send.key === key && !runRouting.has(send.runId) && !settledRuns.has(send.runId)) return send.runId;
+  }
 }
 
 /** True while a send to this session still waits for its acknowledgment. */

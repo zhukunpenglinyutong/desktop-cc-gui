@@ -1,5 +1,12 @@
 import { vi } from "vitest";
 
+// Timeline tests supply the bot catalog through the store and run without a host.
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(),
+  listen: vi.fn(async () => () => {}),
+  invoke: vi.fn(async (command: string) => { throw new Error("Unexpected IPC: " + command); }),
+}));
+
 const searchHarness = vi.hoisted(() => ({
   itemKey: undefined as undefined | ((index: number) => string | number),
   handlers: new Map<string, () => void>(),

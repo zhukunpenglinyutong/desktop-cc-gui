@@ -1,5 +1,8 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import { dispatchRefsFromArgs, isCompleteJobsRoster, jobState, type AgentOutcome, type AgentTaskStepState } from "../components/agent-runs";
+import { transcriptRows } from "./message-order";
+
+export { markTranscriptRows } from "./message-order";
 
 const SUBAGENT_STATUS_BUCKETS = ["jobs", "peers", "progress"] as const;
 
@@ -14,15 +17,6 @@ type StatusRowSource = {
 };
 // Appending rows changes their local seq, not their transcript identity/order.
 const statusRowSources = new WeakMap<Message, StatusRowSource>();
-// Rows parsed from a transcript carry the engine host's clock; rows appended
-// from the live event stream carry this machine's. The two clocks are not
-// comparable (a WSL / remote host can run minutes behind after a suspend), so
-// supersede checks only trust timestamps from transcript rows.
-const transcriptRows = new WeakSet<Message>();
-
-export function markTranscriptRows(rows: Message[]): void {
-  for (const row of rows) transcriptRows.add(row);
-}
 
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)

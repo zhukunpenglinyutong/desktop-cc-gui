@@ -16,6 +16,7 @@ import {
   beginRefreshCheck,
   cancelRefreshCheck,
   hasUnackedSend,
+  observedRuns,
   routedRunsFor,
   runRouting,
   stoppingRuns,
@@ -32,30 +33,15 @@ import type { SessionState } from "./stream";
 import type { PlanReview, SessionMeta } from "@/lib/ipc";
 import type { SessionDeps } from "./sessions";
 import { markTranscriptRows } from "./subagent-status-rows";
+import { mergeInitialHistory, restorePagedPrompt } from "./remote-history";
 import { windowsAgyWorkspace } from "./session-catalog";
 import type { SubagentStatusRefresh } from "./subagent-status-refresh";
+import { appendAfterHistory, pendingControl } from "./message-order";
 
 export function omitKey(rec: Record<string, boolean>, key: string) {
   const next = { ...rec };
   delete next[key];
   return next;
-}
-
-function pendingControl(row: Message): boolean {
-  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
-}
-
-/** Keep the original callback identity even when history occupies its seq. */
-function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
-  if (!rows.length) return history;
-  let seq = history.at(-1)?.seq ?? 0;
-  return [...history, ...rows.map((row) => {
-    seq = Math.max(seq + 1, row.seq);
-    if (seq === row.seq) return row;
-    return pendingControl(row)
-      ? { ...row, seq, actionSeq: row.actionSeq ?? row.seq }
-      : { ...row, seq };
-  })];
 }
 
 function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
@@ -75,13 +61,18 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
 /** The transcript may already include the beginning of a turn observed while
  * its first page was in flight. Compare only a contiguous suffix/prefix, never
  * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
-function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
+function mergeFirstPage(history: Message[], live: Message[], priorCount: number, streaming: boolean, hasEarlier: boolean): Message[] {
   // An evicted window can still contain the tail of a completed run. Only
   // controls and plans survive from that window; preserve all new arrivals.
   const arrivals = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
   const joined = joinCodexPatches(history, arrivals, matchesTranscriptRow);
   if (joined) history = joined.messages;
   const tail = joined?.remaining ?? arrivals;
+  const first = tail.findIndex(row => row.role === "user" && row.remoteRequestId);
+  if (first >= 0) {
+    const prefix = first ? mergeFirstPage(history, tail.slice(0, first), 0, streaming, hasEarlier) : history;
+    return mergeInitialHistory(prefix, tail.slice(first), streaming, hasEarlier);
+  }
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
   if (!incoming.length) return appendAfterHistory(history, tail);
   // A compaction marker exists only on disk. Compare the surrounding messages
@@ -339,7 +330,7 @@ export class SessionHistory {
     // Defer the missing page until the next idle selection, so a disk
     // snapshot cannot overwrite live chunks.
     if (existing?.loading || (existing?.historyEvicted && existing.streaming)) return;
-    if (existing && !existing.historyEvicted && existing.messages.length > 0) {
+    if (existing?.messages.length && !existing.historyEvicted && existing.historyLoaded !== false) {
       void this.status.refreshSubagentStatus(key);
       return;
     }
@@ -366,7 +357,9 @@ export class SessionHistory {
       const pending = drainPending(key);
       const liveMessages = applyPendingStream(current, pending);
       patchSession(set, key, {
-        messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
+        messages: mergeFirstPage(history, liveMessages, existing?.historyLoaded === false ? 0 :
+          (existing?.messages.length ?? 0), current.streaming, page.nextBefore != null),
+        historyLoaded: true,
         historyReceipts: undefined,
         historyEvicted: false,
         recoverEarlyHistory: undefined,
@@ -431,7 +424,7 @@ export class SessionHistory {
           [key]: {
             ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
             historySource: session,
-            loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
+            loading: false, historyLoaded: true, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
           },
         },
         pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
@@ -580,9 +573,13 @@ export class SessionHistory {
       );
       if (!this.ownsRead(targetKey, readId, source)) return;
       const current = get().bySession[targetKey];
-      const history = applyHistoryReceipts(page.messages, current.historyReceipts);
+      const history = applyHistoryReceipts(page.messages, current.historyReceipts).slice();
       markTranscriptRows(history);
       markTranscriptRows(page.subagentHistory);
+      restorePagedPrompt(history, current.messages, routedRunsFor(targetKey).flatMap(runId => {
+        const owner = observedRuns.get(runId);
+        return owner?.prompt ? [owner] : [];
+      }));
       patchSession(set, targetKey, {
         messages: [...history, ...current.messages],
         historyReceipts: undefined,

@@ -71,6 +71,7 @@ pub(super) async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    input: super::ChatInput,
 ) -> Result<SendResult, String> {
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -107,6 +108,17 @@ pub(super) async fn send_message_inner_with_sink(
         key: run_id.clone(),
         killed: Arc::clone(&killed),
     };
+    // A manual follow-up reserves its own id before handing off to the reader.
+    // Automatic resumptions reuse the old id and have no new user input.
+    if let Some(turn) = input.observed_turn(
+        &run_id,
+        &workspace_path,
+        session_id.as_deref(),
+        &prompt,
+        image_paths.as_deref(),
+    ) {
+        state.processes.track_remote_turn(&run_id, turn);
+    }
     let run = ChatRun {
         state,
         sink,

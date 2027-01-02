@@ -125,6 +125,54 @@ async fn default_settings_reuse_parked_claude_process() {
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn parked_claude_projects_manual_prompt_once_and_never_repeats_it_on_auto_resume() {
+    let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    let body = [
+        APPROVAL_INIT,
+        APPROVAL_BACKGROUND_TASK,
+        APPROVAL_RESULT,
+        "read -r next\nprintf '%s\\n' \"$next\" > reply.json\n",
+        "i=0; while [ ! -e release ] && [ $i -lt 250 ]; do i=$((i+1)); sleep 0.02; done\n",
+        APPROVAL_RESULT,
+        "echo '{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}'\n",
+        "echo '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"background finished\"}}}'\n",
+        APPROVAL_RESULT,
+    ]
+    .concat();
+    let (app, events, first, ws) = start_approval_run("project-followup", &body, "auto").await;
+    eventually(|| position(&events, "done")).await.unwrap();
+    let second = interject(&app, &ws, "manual", "continue", None, None)
+        .await
+        .unwrap();
+    let input = eventually(|| recorded_reply(&ws)).await.unwrap();
+    assert!(input["message"]["content"].to_string().contains("continue"));
+    std::fs::write(ws.join("release"), "").unwrap();
+    eventually(|| {
+        let events = events.lock().unwrap();
+        (events.iter().filter(|e| e["kind"] == "done").count() == 3).then_some(())
+    })
+    .await
+    .expect("the original turn, manual follow-up and background continuation all finish");
+    let events = events.lock().unwrap();
+    let prompts: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            let text = e["remotePrompt"]["text"].as_str()?;
+            Some((e["remoteRequestId"].as_str().unwrap(), text))
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [(first.as_str(), "go"), (second.as_str(), "continue")]
+    );
+    let resumed = events.iter().find(|e| e["kind"] == "turn_resumed").unwrap();
+    assert_eq!(resumed["runId"], second);
+    assert!(resumed["remotePrompt"].is_null());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn parked_claude_routes_to_current_channel_and_workspace() {
     let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
     let body = [

@@ -70,12 +70,28 @@ export interface QuestionSpec {
 
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
+export interface CodexMemoryCitation {
+  entries: { path: string; lineStart: number; lineEnd: number; note: string }[];
+  threadIds: string[];
+}
+
 export interface Message {
+  /** Identifies a prompt while reconciling live rows with native history. */
+  remoteRequestId?: string;
+  remoteAcceptedAt?: number;
+  remoteFailed?: boolean;
+  remoteFailedAt?: number;
+  imagesWithheld?: boolean;
   seq: number;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
+  /** Codex assistant message phase, when reported by the engine. */
+  assistantPhase?: string | null;
+  /** Run-scoped identity of a streamed Codex assistant item. */
+  assistantItemKey?: string;
+  memoryCitation?: CodexMemoryCitation;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
   /** Full tool-call arguments; shown in the expandable tool-call panel. */
@@ -112,6 +128,9 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime identity shared by copies of a local prompt. Its source and
+   * computer-use permission stay in the sending client's weak collections. */
+  localPrompt?: { readonly requestId: string };
   /** Runtime-only grouping for output received without a local prompt.
    *  Retained when history loading renumbers a live row. */
   observedTurn?: number;

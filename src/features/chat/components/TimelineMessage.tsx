@@ -330,6 +330,7 @@ function AgentBadge({
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
 function UserMessageRow({ message, workspacePath }: { message: Message; workspacePath: string }) {
+  const { t } = useTranslation();
   const stripped = useMemo(() => stripAgentBlock(message.text), [message.text]);
   const renderedText = useMemo(() => {
     const root = workspacePath;
@@ -367,7 +368,8 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
           {message.images && message.images.length > 0 && (
             <MessageImages images={message.images} />
           )}
-          {renderedText}
+          {message.imagesWithheld && !message.images?.length && !stripped.text.trim()
+            ? t("chat.imageNotShared") : renderedText}
         </CollapsibleMessage>
       </div>
       {/* 复制用 strip 之后的**显示文本**（`stripped.text`），与改动前的 UserMessageCopy

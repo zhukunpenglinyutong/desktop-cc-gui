@@ -46,7 +46,7 @@ const captureBuffers = new Map<string, CaptureBuffer>();
 export const pendingRuns = new Map<string, RunLifecycle>();
 /** Run ids already bound to a lifecycle (bounded, oldest first). Keeps a
  * trailing event from a settled run off another run's pending lifecycle. */
-const knownRunIds = new Set<string>();
+export const knownRunIds = new Set<string>();
 const KNOWN_RUN_ID_LIMIT = 512;
 /** Events that outran an ambiguous set of same-engine pending sends. The
  * SendResult later identifies the owner and replays that run in order. */
@@ -100,7 +100,7 @@ export function bufferEarlyEvent(event: ChatEngineEvent): void {
   }
 }
 
-function rememberRunId(runId: string): void {
+export function rememberRunId(runId: string): void {
   knownRunIds.add(runId);
   if (knownRunIds.size > KNOWN_RUN_ID_LIMIT) {
     const oldest = knownRunIds.values().next().value;

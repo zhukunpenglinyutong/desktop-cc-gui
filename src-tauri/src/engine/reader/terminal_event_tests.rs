@@ -1,5 +1,7 @@
 use super::*;
 
+mod remote_review;
+
 #[derive(Default)]
 struct Collector(Mutex<Vec<Value>>);
 impl event_sink::Emit for Collector {
@@ -465,4 +467,225 @@ async fn mixed_event_replay_keeps_sequence_and_only_one_terminal() {
         assert_eq!(state.saw_error, failed);
         assert_eq!(state.saw_done, !failed);
     }
+}
+
+#[test]
+fn remote_turn_shares_desktop_text_without_local_paths_or_private_inputs() {
+    use super::super::ChatInput;
+    let images = [String::from("D:/private/image.png")];
+    let input = |source: ChatInput| {
+        source.observed_turn("request", "work", Some("thread"), "question", Some(&images))
+    };
+    assert!(input(ChatInput::Private).is_none());
+    let registry = ProcessRegistry::default();
+    registry.track_remote_turn("run", input(ChatInput::Desktop).unwrap());
+    let mut first = serde_json::json!({});
+    registry.project_remote_turn("run", "launch", &mut first);
+    assert_eq!(first["remotePrompt"]["text"], "question");
+    assert!(first["remotePrompt"]["images"].is_null());
+    let mut last = serde_json::json!({});
+    registry.project_remote_turn("run", "done", &mut last);
+    assert_eq!(last["remoteTurnStartedAt"], first["remotePrompt"]["ts"]);
+    assert_eq!(last["remoteRequestId"], "request");
+    assert!(last.get("remotePrompt").is_none());
+}
+
+#[tokio::test]
+async fn remote_turn_projects_plain_input_once_when_codex_session_is_known() {
+    for resume in [None, Some("native-thread")] {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "codex".into(),
+            run_id: "mobile-run".into(),
+            db: None,
+            followup: None,
+        };
+        core.registry.track_remote_turn(
+            &core.run_id,
+            super::super::registry::RemoteTurnInput::new(
+                &core.run_id,
+                "shared-workspace",
+                resume,
+                "手机输入 🌱",
+                None,
+            ),
+        );
+        let mut state = TurnState::new(resume.map(str::to_string));
+        core.dispatch_event(&mut state, EngineEvent::Model("codex-model".into()));
+        core.dispatch_event(&mut state, EngineEvent::SessionId("native-thread".into()));
+        core.dispatch_event(&mut state, EngineEvent::Delta("streaming".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Done {
+                session_id: None,
+                usage: None,
+            },
+        );
+        core.sink.flush();
+
+        let events = collector.0.lock().unwrap();
+        let prompts: Vec<_> = events
+            .iter()
+            .filter(|event| event.get("remotePrompt").is_some())
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        let prompt = prompts[0];
+        assert_eq!(prompt["sessionId"], "native-thread");
+        assert_eq!(prompt["remoteRequestId"], "mobile-run");
+        assert_eq!(prompt["workspacePath"], "shared-workspace");
+        assert_eq!(prompt["remotePrompt"]["text"], "手机输入 🌱");
+        assert_eq!(
+            prompt["kind"],
+            if resume.is_some() { "model" } else { "session" }
+        );
+        assert_eq!(events[events.len() - 2]["kind"], "delta");
+        assert_eq!(events.last().unwrap()["remoteRequestId"], "mobile-run");
+        assert!(core.registry.take_remote_turn(&core.run_id).is_none());
+    }
+}
+
+fn assert_prompt_after_late_id(terminal: EngineEvent, kind: &str) {
+    let collector = Arc::new(Collector::default());
+    let core = TurnCore {
+        sink: event_sink::EventSink::new(collector.clone()),
+        registry: Arc::new(ProcessRegistry::default()),
+        engine_id: "codex".into(),
+        run_id: format!("remote-late-session-{kind}"),
+        db: None,
+        followup: None,
+    };
+    let images = vec!["D:/shared/screenshot.png".to_string()];
+    core.registry.track_remote_turn(
+        &core.run_id,
+        super::super::registry::RemoteTurnInput::new(
+            &core.run_id,
+            "D:/shared",
+            None,
+            "Describe this screenshot",
+            Some(&images),
+        ),
+    );
+    let mut state = TurnState::new(None);
+    core.dispatch_event(&mut state, EngineEvent::Delta("answer".into()));
+    core.dispatch_event(&mut state, terminal);
+    core.dispatch_event(&mut state, EngineEvent::SessionId("native-thread".into()));
+    core.sink.flush();
+
+    let events = collector.0.lock().unwrap();
+    let prompts: Vec<_> = events
+        .iter()
+        .filter(|event| event.get("remotePrompt").is_some())
+        .collect();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["sessionId"], "native-thread");
+    assert_eq!(prompts[0]["remoteRequestId"], core.run_id);
+    assert_eq!(prompts[0]["workspacePath"], "D:/shared");
+    assert_eq!(
+        prompts[0]["remotePrompt"]["text"],
+        "Describe this screenshot"
+    );
+    assert_eq!(
+        prompts[0]["remotePrompt"]["images"],
+        serde_json::json!(images)
+    );
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == kind).count(),
+        1
+    );
+    assert!(core.registry.take_remote_turn(&core.run_id).is_none());
+}
+
+#[tokio::test]
+async fn remote_turn_publishes_input_when_the_first_session_id_follows_done() {
+    assert_prompt_after_late_id(
+        EngineEvent::Done {
+            session_id: None,
+            usage: None,
+        },
+        "done",
+    );
+}
+
+#[tokio::test]
+async fn remote_turn_publishes_input_when_the_first_session_id_follows_error() {
+    assert_prompt_after_late_id(EngineEvent::Error("turn failed".into()), "error");
+}
+
+#[test]
+fn remote_turn_waiting_for_a_session_id_is_removed_only_by_its_pid() {
+    use super::super::registry::{ChildEntry, RemoteTurnInput};
+    for remove in [
+        ProcessRegistry::remove_if_pid,
+        ProcessRegistry::remove_run_if_pid,
+    ] {
+        let registry = ProcessRegistry::default();
+        let run = "remote-no-session-id";
+        let pid = super::super::registry::next_virtual_pid();
+        registry.insert(
+            run.into(),
+            ChildEntry {
+                child: None,
+                pid,
+                run_id: run.into(),
+                killed: Default::default(),
+                reader_abort: Default::default(),
+                stdin: None,
+                questions: Default::default(),
+                plans: Default::default(),
+            },
+        );
+        registry.track_remote_turn(
+            run,
+            RemoteTurnInput::new(run, "D:/shared", None, "Input", None),
+        );
+        let mut terminal = serde_json::json!({ "sessionId": null });
+        registry.project_remote_turn(run, "done", &mut terminal);
+
+        remove(&registry, run, pid - 1);
+        let mut pending = serde_json::json!({ "sessionId": null });
+        registry.project_remote_turn(run, "model", &mut pending);
+        assert_eq!(pending["remoteRequestId"], run);
+        assert!(registry.get(run).is_some());
+
+        remove(&registry, run, pid);
+        assert!(registry.get(run).is_none());
+        assert!(registry.take_remote_turn(run).is_none());
+    }
+}
+
+#[tokio::test]
+async fn remote_turn_on_parked_claude_run_waits_for_turn_resumed() {
+    let collector = Arc::new(Collector::default());
+    let core = TurnCore {
+        sink: event_sink::EventSink::new(collector.clone()),
+        registry: Arc::new(ProcessRegistry::default()),
+        engine_id: "claude".into(),
+        run_id: "parked-run".into(),
+        db: None,
+        followup: None,
+    };
+    let mut input = super::super::registry::RemoteTurnInput::new(
+        "new-request",
+        "shared-workspace",
+        Some("native-thread"),
+        "Follow up",
+        None,
+    );
+    input.wait_for_resume = true;
+    core.registry.track_remote_turn(&core.run_id, input);
+    let mut state = TurnState::new(Some("native-thread".into()));
+    state.awaiting_followup = true;
+    core.dispatch_event(&mut state, EngineEvent::Model("claude-model".into()));
+    core.dispatch_event(&mut state, EngineEvent::Delta("reply".into()));
+    core.sink.flush();
+
+    let events = collector.0.lock().unwrap();
+    assert!(events[0].get("remotePrompt").is_none());
+    assert_eq!(events[1]["kind"], "turn_resumed");
+    assert_eq!(events[1]["runId"], "parked-run");
+    assert_eq!(events[1]["remoteRequestId"], "new-request");
+    assert_eq!(events[1]["remotePrompt"]["text"], "Follow up");
+    assert!(events[2].get("remotePrompt").is_none());
 }

@@ -288,10 +288,22 @@ function createClosedTabCache(deps: TabDeps) {
         if (!open?.has(key)) state.cancelSubagentStatusRefresh?.(key);
       }
     }
+    // A late native ID correction can populate an unopened tab without
+    // transitioning through a live run in the destination.
+    if (state.bySession !== prev.bySession && !runsChanged) {
+      for (const key of Object.keys(state.bySession)) {
+        const session = state.bySession[key];
+        if (!prev.bySession[key] && session?.historyLoaded === false && session.settledRunIds?.length &&
+            !session.streaming && !state.openTabs.some(tab => tabKey(tab) === key) && !closedTabCache.includes(key)) {
+          closedTabCache.push(key);
+        }
+      }
+    }
     // An observed or explicitly resumed turn can outlive its cache entry.
     if (runsChanged) {
       for (const key of Object.keys(state.streamingByKey)) {
-        if (!prev.streamingByKey[key] && state.bySession[key]?.historyEvicted &&
+        const session = state.bySession[key];
+        if (!prev.streamingByKey[key] && (session?.historyEvicted || session?.historyLoaded === false) &&
             !open?.has(key) && !closedTabCache.includes(key)) closedTabCache.push(key);
       }
     }

@@ -60,6 +60,7 @@ it("isolates concurrent export chunks and rejects out-of-order, truncated, or di
     receive(frame: object) { this.onmessage({ data: JSON.stringify(frame) }); }
     disconnect() { this.readyState = 3; this.onclose(); }
   }
+  vi.useFakeTimers();
   vi.stubGlobal("WebSocket", Socket);
   try {
     const { invoke } = await loadTransport();
@@ -89,9 +90,16 @@ it("isolates concurrent export chunks and rejects out-of-order, truncated, or di
 
     // Mid-stream disconnect rejects pending chunked export and releases state.
     socket.receive({ type: "exportChunk", id: 4, index: 0, payload: '[{"role":"user"' });
+    const disconnected = socket;
     socket.disconnect();
     await expect(dropped).rejects.toThrow("web bridge disconnected");
+
+    // Complete the retry while this test still owns the WebSocket constructor.
+    await vi.advanceTimersToNextTimerAsync();
+    expect(socket).not.toBe(disconnected);
+    socket.onopen();
   } finally {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

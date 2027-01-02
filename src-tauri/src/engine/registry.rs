@@ -92,6 +92,40 @@ pub(crate) struct FollowupRequest {
     pub reply: oneshot::Sender<Result<bool, String>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct RemoteTurnInput {
+    request_id: String,
+    started_at: u64,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: Option<Value>,
+    pub(crate) wait_for_resume: bool,
+    ended: bool,
+}
+
+impl RemoteTurnInput {
+    pub(crate) fn new(
+        request_id: &str,
+        workspace_path: &str,
+        session_id: Option<&str>,
+        text: &str,
+        images: Option<&[String]>,
+    ) -> Self {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        Self {
+            request_id: request_id.to_string(),
+            started_at: ts,
+            workspace_path: workspace_path.to_string(),
+            session_id: session_id.map(str::to_string),
+            prompt: Some(serde_json::json!({ "text": text, "images": images, "ts": ts })),
+            wait_for_resume: false,
+            ended: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ProcessRegistry(
     pub Mutex<HashMap<String, ChildEntry>>,
@@ -104,6 +138,7 @@ pub struct ProcessRegistry(
     /// CodeBuddy children between turns, excluded from active-run accounting.
     pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
+    Mutex<HashMap<String, RemoteTurnInput>>,
 );
 
 pub(crate) struct ToolPermissionDecision {
@@ -126,6 +161,47 @@ pub(crate) fn active_run_count(map: &HashMap<String, ChildEntry>) -> usize {
 /// Two concurrent runs of one session must never evict each other's entries:
 /// an evicted child leaks (no key routes an interrupt to it).
 impl ProcessRegistry {
+    pub(crate) fn track_remote_turn(&self, run_id: &str, input: RemoteTurnInput) {
+        if let Ok(mut turns) = self.6.lock() {
+            turns.insert(run_id.to_string(), input);
+        }
+    }
+
+    pub(crate) fn take_remote_turn(&self, run_id: &str) -> Option<RemoteTurnInput> {
+        self.6.lock().ok()?.remove(run_id)
+    }
+
+    pub(crate) fn project_remote_turn(&self, run_id: &str, kind: &str, payload: &mut Value) {
+        let Ok(mut turns) = self.6.lock() else {
+            return;
+        };
+        let Some(input) = turns.get_mut(run_id) else {
+            return;
+        };
+        let terminal = matches!(kind, "done" | "error");
+        input.ended |= terminal;
+        payload["remoteRequestId"] = Value::from(input.request_id.as_str());
+        payload["remoteTurnStartedAt"] = Value::from(input.started_at);
+        payload["workspacePath"] = Value::from(input.workspace_path.as_str());
+        // A reader can explicitly withhold an unconfirmed session (e.g. a busy
+        // OpenCode session). Only supply a default when the field is absent.
+        if payload.get("sessionId").is_none() {
+            if let Some(session_id) = input.session_id.as_deref() {
+                payload["sessionId"] = Value::from(session_id);
+            }
+        }
+        if payload["sessionId"].is_string()
+            && (!input.wait_for_resume || kind == "turn_resumed" || input.ended)
+        {
+            if let Some(prompt) = input.prompt.take() {
+                payload["remotePrompt"] = prompt;
+            }
+        }
+        if input.ended && input.prompt.is_none() {
+            turns.remove(run_id);
+        }
+    }
+
     /// Clone the entry registered under `key` (run id or session id).
     pub(crate) fn get(&self, key: &str) -> Option<ChildEntry> {
         self.0.lock().ok().and_then(|map| map.get(key).cloned())
@@ -259,6 +335,7 @@ impl ProcessRegistry {
         }) {
             // A parked process may still be holding this launch's handoff.
             token.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.take_remote_turn(key);
             map.retain(|_, entry| entry.run_id != key || entry.pid != 0 || entry.child.is_some());
         }
     }
@@ -268,7 +345,9 @@ impl ProcessRegistry {
     pub(crate) fn remove_if_pid(&self, key: &str, pid: u32) {
         if let Ok(mut map) = self.0.lock() {
             if map.get(key).map(|entry| entry.pid) == Some(pid) {
-                map.remove(key);
+                if map.remove(key).is_some_and(|entry| entry.run_id == key) {
+                    self.take_remote_turn(key);
+                }
             }
         }
     }
@@ -280,6 +359,9 @@ impl ProcessRegistry {
     /// the live successor.
     pub(crate) fn remove_run_if_pid(&self, run_id: &str, pid: u32) {
         if let Ok(mut map) = self.0.lock() {
+            if map.get(run_id).is_some_and(|entry| entry.pid == pid) {
+                self.take_remote_turn(run_id);
+            }
             map.retain(|_, entry| entry.run_id != run_id || entry.pid != pid);
         }
     }

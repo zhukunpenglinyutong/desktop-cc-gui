@@ -36,6 +36,10 @@ pub(super) async fn finish_process(
     if status.is_some() {
         state.confirm_exit(&ctx.core);
     }
+    // A synthesized terminal needs the same request identity as streamed events.
+    ctx.core
+        .registry
+        .remove_run_if_pid(&ctx.core.run_id, ctx.pid);
     ctx.core.sink.flush();
     drop(ctx);
     drop(idle_exit);
@@ -68,9 +72,6 @@ fn retire_run(ctx: &RunContext, state: &mut TurnState) {
     // Snapshot the exact owner before notifying observers. A resumed run
     // may already hold the original session id while these notices flush.
     settle_pending_cards(&ctx.core, state, ctx.pid);
-    ctx.core
-        .registry
-        .remove_run_if_pid(&ctx.core.run_id, ctx.pid);
 }
 
 fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::process::ExitStatus>) {
@@ -87,9 +88,7 @@ fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::proc
     let failed = status.map(|s| !s.success()).unwrap_or(true);
     if failed && !state.saw_error && !stderr_tail.is_empty() {
         state.push(
-            &ctx.core.sink,
-            &ctx.core.run_id,
-            &ctx.core.engine_id,
+            &ctx.core,
             "warn",
             Value::String(format!("engine stderr: {stderr_tail}")),
         );
@@ -100,13 +99,7 @@ fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::proc
         if killed {
             // User-initiated stop: commit whatever streamed so far as a
             // normal turn end — a SIGKILL'd child is not a failure.
-            state.push(
-                &ctx.core.sink,
-                &ctx.core.run_id,
-                &ctx.core.engine_id,
-                "done",
-                serde_json::json!({ "usage": null }),
-            );
+            state.push(&ctx.core, "done", serde_json::json!({ "usage": null }));
         } else if failed || !state.saw_any_output || state.attempt_error.is_some() {
             let mut message = state.attempt_error.take().unwrap_or_else(|| {
                 format!(
@@ -132,22 +125,10 @@ fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::proc
                     message.push_str(&format!(": {stdout_tail}"));
                 }
             }
-            state.push(
-                &ctx.core.sink,
-                &ctx.core.run_id,
-                &ctx.core.engine_id,
-                "error",
-                Value::String(message),
-            );
+            state.push(&ctx.core, "error", Value::String(message));
         } else {
             // Clean EOF without an explicit done line (kimi).
-            state.push(
-                &ctx.core.sink,
-                &ctx.core.run_id,
-                &ctx.core.engine_id,
-                "done",
-                serde_json::json!({ "usage": null }),
-            );
+            state.push(&ctx.core, "done", serde_json::json!({ "usage": null }));
         }
     }
 }

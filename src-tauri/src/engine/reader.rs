@@ -72,6 +72,7 @@ pub(crate) struct TurnState {
     seq: u64,
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     pub(crate) native_session_id: Option<String>,
+    remote_workspace: Option<String>,
     #[cfg(any(windows, test))]
     new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
@@ -106,6 +107,7 @@ impl TurnState {
             seq: 0,
             slash_catalog: None,
             native_session_id: preassigned,
+            remote_workspace: None,
             #[cfg(any(windows, test))]
             new_agy_workspace: None,
             saw_done: false,
@@ -133,52 +135,35 @@ impl TurnState {
             .map(|(id, deadline)| (id.clone(), *deadline))
     }
 
-    fn push(
-        &mut self,
-        sink: &Arc<event_sink::EventSink>,
-        run_id: &str,
-        engine_id: &str,
-        kind: &str,
-        data: Value,
-    ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, None)
+    pub(super) fn push(&mut self, core: &TurnCore, kind: &str, data: Value) {
+        self.push_with_gen_ms(core, kind, data, None)
     }
 
     /// Push a usage/done report carrying the measured generation window.
-    fn push_with_gen_ms(
-        &mut self,
-        sink: &Arc<event_sink::EventSink>,
-        run_id: &str,
-        engine_id: &str,
-        kind: &str,
-        data: Value,
-        gen_ms: Option<u64>,
-    ) {
-        self.push_meta(sink, run_id, engine_id, kind, data, gen_ms)
-    }
-
-    fn push_meta(
-        &mut self,
-        sink: &Arc<event_sink::EventSink>,
-        run_id: &str,
-        engine_id: &str,
-        kind: &str,
-        data: Value,
-        gen_ms: Option<u64>,
-    ) {
+    fn push_with_gen_ms(&mut self, core: &TurnCore, kind: &str, data: Value, gen_ms: Option<u64>) {
         if !self.exit_confirmed
-            && run_id.starts_with("pa-")
-            && matches!(engine_id, "pi" | "codex")
+            && core.run_id.starts_with("pa-")
+            && matches!(core.engine_id.as_str(), "pi" | "codex")
             && matches!(kind, "done" | "error")
         {
             self.pending_terminal = Some((kind.to_string(), data));
             return;
         }
+        core.sink.push(self.event_payload(core, kind, data, gen_ms));
+    }
+
+    fn event_payload(
+        &mut self,
+        core: &TurnCore,
+        kind: &str,
+        data: Value,
+        gen_ms: Option<u64>,
+    ) -> Value {
         self.seq += 1;
         let mut payload = serde_json::json!({
-            "runId": run_id,
+            "runId": core.run_id,
             "sessionId": self.native_session_id,
-            "engine": engine_id,
+            "engine": core.engine_id,
             "seq": self.seq,
             "kind": kind,
             "data": data,
@@ -189,6 +174,17 @@ impl TurnState {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
         });
+        core.registry
+            .project_remote_turn(&core.run_id, kind, &mut payload);
+        // The reader can correct a provisional session after its terminal.
+        // Retain only the workspace once the registry has released the input.
+        if matches!(kind, "done" | "error") {
+            self.remote_workspace = payload["workspacePath"].as_str().map(str::to_owned);
+        } else if kind == "session" && payload.get("workspacePath").is_none() {
+            if let Some(workspace) = &self.remote_workspace {
+                payload["workspacePath"] = Value::from(workspace.as_str());
+            }
+        }
         if let Some(gen_ms) = gen_ms {
             // Measured generation window (stream open → close, tool execution
             // excluded) for the report that just landed. Absent on every
@@ -196,7 +192,7 @@ impl TurnState {
             // consecutive-report timing in that case.
             payload["genMs"] = Value::from(gen_ms);
         }
-        sink.push(payload);
+        payload
     }
 
     /// Mark the model as generating: opens the window when none is open.
@@ -229,7 +225,7 @@ impl TurnState {
     pub(crate) fn confirm_exit(&mut self, core: &TurnCore) {
         self.exit_confirmed = true;
         if let Some((kind, data)) = self.pending_terminal.take() {
-            self.push(&core.sink, &core.run_id, &core.engine_id, &kind, data);
+            self.push(core, &kind, data);
         }
     }
 }
@@ -344,13 +340,7 @@ impl TurnCore {
             }
         }
         if announce {
-            state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
-                "session",
-                Value::String(id.to_string()),
-            );
+            state.push(self, "session", Value::String(id.to_string()));
         }
     }
 
@@ -371,9 +361,7 @@ impl TurnCore {
         state.gen_end();
         super::activity::tool_permission_requested(&self.run_id, &self.engine_id, request_id);
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "question",
             serde_json::json!({
                 "requestId": request_id,
@@ -449,9 +437,7 @@ impl TurnCore {
                 },
             );
             state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
+                self,
                 "question_settled",
                 serde_json::json!({
                     "requestId": request_id,
@@ -487,9 +473,7 @@ impl TurnCore {
             },
         );
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "question_settled",
             serde_json::json!({
                 "requestId": request_id,

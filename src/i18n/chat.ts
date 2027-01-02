@@ -875,6 +875,7 @@ export function chatMessages(text: Localize) {
     ),
     imagesUnsupported: text("该引擎不支持图片", "This engine does not support images", "이 엔진은 이미지를 지원하지 않습니다"),
     imagePasteFailed: text("图片粘贴失败：{{message}}", "Failed to paste image: {{message}}", "이미지 붙여넣기 실패: {{message}}"),
+    imageNotShared: text("图片未共享", "Image not shared", "이미지가 공유되지 않았습니다"),
     imageImportFailed: text(
       "附件导入失败：{{message}}",
       "Failed to import attachment: {{message}}",

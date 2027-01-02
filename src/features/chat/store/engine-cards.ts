@@ -17,6 +17,16 @@ import {
 } from "./ask-loop";
 import type { ChatEngineEvent, EngineEventDeps, EventNotifications } from "./engine-events";
 
+/** Keep the callback stable when another exchange shifts this card. */
+function controlPosition(messages: Message[], deps: EngineEventDeps) {
+  const seq = (messages.at(-1)?.seq ?? 0) + 1;
+  const rows = deps.allRows?.() ?? messages;
+  const used = new Set(rows.filter(row => row.grant || row.question).map(row => row.actionSeq ?? row.seq));
+  let actionSeq = seq;
+  while (used.has(actionSeq)) actionSeq++;
+  return actionSeq === seq ? { seq } : { seq, actionSeq };
+}
+
 /** Patch the grant state of one card row, located by its message seq. */
 export function patchGrantBySeq(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
@@ -116,9 +126,10 @@ export function onPermissionDenied(
           ((path ? m.path === path : m.text === message) && m.grant?.status !== "declined")),
     );
     if (dup) return null;
-    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    const position = controlPosition(messages, deps);
+    rowSeq = position.actionSeq ?? position.seq;
     return [...messages, {
-      seq: rowSeq,
+      ...position,
       role: "grant",
       text: message,
       path,
@@ -196,7 +207,7 @@ function onToolPermission(
       m.question.requestId === requestId)) return null;
     added = true;
     return [...messages, {
-      seq: (messages.at(-1)?.seq ?? 0) + 1,
+      ...controlPosition(messages, deps),
       role: "question",
       text: toolName,
       ts: new Date().toISOString(),
@@ -290,9 +301,10 @@ export function onQuestion(
       (m) => m.role === "question" && m.question?.runId === event.runId && m.question.requestId === requestId,
     );
     if (dup) return null;
-    rowSeq = (messages.at(-1)?.seq ?? 0) + 1;
+    const position = controlPosition(messages, deps);
+    rowSeq = position.actionSeq ?? position.seq;
     return [...messages, {
-      seq: rowSeq,
+      ...position,
       role: "question",
       text: spec.question ?? "",
       ts: new Date().toISOString(),

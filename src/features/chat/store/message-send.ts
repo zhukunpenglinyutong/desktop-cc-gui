@@ -1,7 +1,9 @@
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
+import { isWeb } from "@/lib/platform";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { originalPrompt } from "./message-order";
 import i18n from "@/lib/i18n";
 import { sessionKey, type ActiveSession } from "./persistence";
 import {
@@ -170,14 +172,16 @@ function beginTurn(
       : existingSource?.workspacePath === tab.workspacePath
         ? existingSource
         : { workspacePath: tab.workspacePath };
+  const localPrompt = { requestId: hookRunId };
   appendCommittedRows(
     set,
     key,
     [
       {
+        localPrompt,
         role: "user",
         text: prompt,
-        ts: new Date().toISOString(),
+        ...promptTimestamp(get().bySession[key], hookRunId),
         images: images.length ? [...images] : undefined,
       },
     ],
@@ -190,6 +194,7 @@ function beginTurn(
       codexProviderConflict: undefined,
       deliveryUncertain: false,
       interrupted: false,
+      resumedTurn: undefined,
       turnStartedAt: Date.now(),
       activeModel: model,
       // The launch record: this is what the next send starts from.
@@ -219,11 +224,12 @@ export type PreparedTurn = NonNullable<ReturnType<typeof beginTurn>>;
 // Only the original row belongs to this request. An automatic reply or a
 // newly drained queue item may already follow it when the rejection lands.
 function withdrawUnsent(turn: PreparedTurn, target: string) {
-  const { context: { get, set }, pendingSend, optimisticRow, options, composerText, images } = turn;
-  if (pendingSend.cancelled || !optimisticRow) return;
+  const { context: { get, set }, pendingSend, hookRunId, options, composerText, images } = turn;
+  if (pendingSend.cancelled) return;
   const state = get();
   const session = state.bySession[target];
-  if (!session?.messages.includes(optimisticRow)) return;
+  const optimisticRow = session?.messages.find(row => originalPrompt(row) === turn.optimisticRow);
+  if (!optimisticRow && !session?.messages.some(row => row.localPrompt?.requestId === hookRunId)) return;
   patchSession(set, target, {
     messages: session.messages.filter(row => row !== optimisticRow),
     ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
@@ -538,4 +544,12 @@ export async function sendPrompt(
     if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
     events.replayUnclaimedEvents(replayDeps);
   }
+}
+
+function promptTimestamp(history: ChatStore["bySession"][string] | undefined, requestId: string) {
+  const now = Date.now();
+  const ts = new Date(now).toISOString();
+  if (!history?.loading && history?.historyLoaded !== false) return { ts };
+  // The host's clock is authoritative when reconciling a remote echo.
+  return { ts, remoteRequestId: requestId, remoteAcceptedAt: isWeb ? undefined : now };
 }

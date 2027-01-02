@@ -420,6 +420,30 @@ pub async fn list_engines() -> Result<Vec<EngineInfo>, String> {
         .map_err(|error| format!("engine detection task failed: {error}"))
 }
 
+impl ChatInput {
+    fn observed_turn(
+        self,
+        run_id: &str,
+        workspace: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        images: Option<&[String]>,
+    ) -> Option<registry::RemoteTurnInput> {
+        let shared_images = match self {
+            Self::Private => return None,
+            Self::Desktop => None,
+            Self::Remote => Some(images.unwrap_or_default()),
+        };
+        Some(registry::RemoteTurnInput::new(
+            run_id,
+            workspace,
+            session_id,
+            prompt,
+            shared_images,
+        ))
+    }
+}
+
 /// Concurrent engine runs; past this the machine thrashes and the registry
 /// fan-out makes interrupts unreliable anyway.
 /// Counted as distinct runs (run ids), not map entries: one run is keyed
@@ -504,8 +528,58 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        ChatInput::Desktop,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_remote_message(
+    state: &crate::AppState,
+    engine: String,
+    workspace_path: String,
+    session_id: Option<String>,
+    prompt: String,
+    prompt_contributions: Vec<PromptContribution>,
+    native_compact: Option<bool>,
+    image_paths: Option<Vec<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission: Option<String>,
+    provider_id: Option<String>,
+    run_id: Option<String>,
+    computer_use: Option<bool>,
+    memory_bot: Option<String>,
+) -> Result<SendResult, String> {
+    send_message_inner_with_sink(
+        state,
+        Arc::clone(&state.sink),
+        engine,
+        workspace_path,
+        session_id,
+        prompt,
+        prompt_contributions,
+        native_compact,
+        image_paths,
+        model,
+        effort,
+        permission,
+        provider_id,
+        run_id,
+        computer_use,
+        memory_bot,
+        None,
+        false,
+        ChatInput::Remote,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum ChatInput {
+    Private,
+    Desktop,
+    Remote,
 }
 
 /// Pre-warm the single-instance `omp --mode acp` daemon (and optionally load
