@@ -171,6 +171,7 @@ async fn stage_claude_frame_closes_stdin_on_write_timeout() {
     let (reply, _rx) = tokio::sync::oneshot::channel();
     let request = crate::engine::registry::FollowupRequest {
         run_id: "r-timeout".into(),
+        user_event: None,
         payload: Some("x".repeat(512 * 1024)),
         stdin: Some(guard),
         committed: Default::default(),

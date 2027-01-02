@@ -3,8 +3,8 @@ import { ko } from "@/i18n/ko";
 import { zh } from "@/i18n/zh";
 import type { Message } from "@/lib/ipc";
 
-/** The sending client inserts a user row. Other clients only receive the
- * run's output, whose turn identity survives tool pauses and history rebasing.
+/** A client joining mid-turn may miss the prompt. The observed turn
+ * identity survives tool pauses and history rebasing.
  * Cards and compaction summaries do not open a new turn. */
 export function turnStartIndex(messages: readonly Message[], observedTurn?: number): number {
   for (let i = messages.length - 1; i >= 0; i--) {

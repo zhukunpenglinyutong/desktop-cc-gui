@@ -120,6 +120,13 @@ async fn default_settings_reuse_parked_claude_process() {
     })
     .await
     .expect("empty reply must settle the new turn");
+    let events = events.lock().unwrap();
+    let mut turn = events.iter().filter(|e| e["runId"] == next.run_id);
+    let first = turn.next().unwrap();
+    assert_eq!(first["sessionId"], "bg-1");
+    assert_eq!(first["data"]["role"], "user");
+    assert_eq!(first["data"]["text"], "continue");
+    assert!(!turn.any(|e| e["data"]["role"] == "user"));
 }
 
 #[cfg(unix)]

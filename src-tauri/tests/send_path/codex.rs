@@ -80,6 +80,15 @@ async fn codex_wsl_manual_resume_sets_fast_on_the_remote_turn() {
         .await
         .expect("remote completion");
     assert!(position(&events, "error").is_none(), "{events:?}");
+    {
+        let events = events.lock().unwrap();
+        let first = &events[0];
+        assert_eq!(first["kind"], "message");
+        assert_eq!(first["sessionId"], "remote-thread");
+        assert_eq!(first["data"]["role"], "user");
+        assert_eq!(first["data"]["text"], "resume remotely");
+        assert_eq!(first["data"]["images"][0], "assets/图.png");
+    }
     let state = app.state::<AppState>();
     eventually(|| state.processes.0.lock().unwrap().is_empty().then_some(()))
         .await

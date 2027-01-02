@@ -71,7 +71,7 @@ async fn submit_parked(
 ) -> Result<bool, String> {
     let registry = Arc::clone(&ctx.core.registry);
     let parked = registry.awaiting_followup("session").unwrap();
-    let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
+    let send = deliver_to_idle_followup(&registry, &parked, "new", payload, None);
     let accept = async {
         let request = state.followup_rx.take().unwrap().await.unwrap();
         let mut request = reader::stage_claude_frame(request).await;
@@ -170,7 +170,7 @@ async fn delayed_stdin_does_not_write_after_automatic_resume_or_repark() {
             .unwrap()
             .lock_owned()
             .await;
-        let send = deliver_to_idle_followup(registry, &parked, "new", Some("stale".into()));
+        let send = deliver_to_idle_followup(registry, &parked, "new", Some("stale".into()), None);
         tokio::pin!(send);
         tokio::select! {
             biased;

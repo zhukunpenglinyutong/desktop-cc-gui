@@ -8,6 +8,62 @@ import { listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents } from "./store/engine-events";
 import { registerRuntimeSwitchHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 
+describe("cross-client user messages", () => {
+  const tab = { engine: "codex", sessionId: "shared", workspacePath: WS };
+  const key = "codex/shared";
+  const rows = () => useChatStore.getState().bySession[key].messages;
+  const prompt = { ...tab, seq: 0, kind: "message" as const,
+    data: { role: "user", text: "继续", images: ["/tmp/photo.png"] } };
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+  });
+
+  it("shows each observed prompt once before the reply, even for identical consecutive sends", () => {
+    for (const runId of ["remote-a", "remote-b"]) {
+      const event = { ...prompt, runId };
+      handleEngineEvents([event, event], engineDeps());
+      expect(rows().at(-1)).toMatchObject(prompt.data);
+      handleEngineEvents([
+        { ...event, seq: 1, kind: "delta", data: "收到" },
+        { ...event, seq: 2, kind: "done", data: {} },
+        event,
+      ], engineDeps());
+    }
+    expect(rows().map(row => row.text)).toEqual(["继续", "收到", "继续", "收到"]);
+    expect(rows()[0].observedTurn).toBe(rows()[1].observedTurn);
+    expect(rows()[0].observedTurn).not.toBe(rows()[2].observedTurn);
+  });
+
+  it("keeps the local optimistic row when the echo beats the ACK", async () => {
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      const event = { ...prompt, runId: runId! };
+      handleEngineEvents([event, { ...event, seq: 1, kind: "done", data: {} }], engineDeps());
+      return { runId: runId!, sessionId: tab.sessionId };
+    });
+    await useChatStore.getState().send("继续", []);
+    expect(rows().map(row => row.text)).toEqual(["继续"]);
+    expect(rows()[0].images).toBeUndefined();
+  });
+
+  it("keeps an image-only prompt when a session is observed from another client", () => {
+    const event = { ...prompt, runId: "photo-only", data: { ...prompt.data, text: "" } };
+    handleEngineEvents([event, { ...event, seq: 1, kind: "done", data: {} }], engineDeps());
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject(event.data);
+  });
+
+  it("routes a new remote prompt once the engine assigns its native session id", () => {
+    const event = { ...prompt, runId: "remote-new" };
+    handleEngineEvents([
+      { ...event, sessionId: null },
+      { ...event, seq: 1, kind: "session", data: tab.sessionId },
+      { ...event, seq: 2, kind: "done", data: {} },
+    ], engineDeps());
+    expect(rows().map(row => row.text)).toEqual(["继续"]);
+  });
+});
+
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
 

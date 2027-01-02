@@ -191,6 +191,7 @@ async fn exercise_question_turn(reassigned: bool) {
         req,
         "ccgui-no-real-opencode-test-binary".to_string(),
         Arc::new(OpencodeServerState::default()),
+        Some(json!({"kind": "message", "data": {"role": "user", "text": "测试提问"}})),
         Arc::new(AtomicBool::new(false)),
         4_000_000_201,
         port,
@@ -200,6 +201,15 @@ async fn exercise_question_turn(reassigned: bool) {
     server_task.abort();
 
     let kinds = events(&emitter);
+    assert_eq!(kinds[0].0, "message");
+    assert_eq!(kinds[0].1["text"], "测试提问");
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|(_, data)| data["role"] == "user")
+            .count(),
+        1
+    );
     assert!(other
         .questions
         .lock()
@@ -271,6 +281,7 @@ async fn interrupted_startup(abort: bool) {
         req,
         "ccgui-no-real-opencode-test-binary".into(),
         Arc::new(OpencodeServerState::default()),
+        None,
         Arc::clone(&killed),
         4_000_000_201,
         port,

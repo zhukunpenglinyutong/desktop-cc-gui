@@ -63,6 +63,11 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
   if (saved.role === "tool" && saved.toolCallId && incoming.toolCallId) {
     return saved.toolCallId === incoming.toolCallId;
   }
+  // The host may trim a pasted prompt when writing history. Compare just the
+  // overlapping rows and keep the original text on the live user message.
+  if (saved.role === "user" && incoming.observedTurn != null) {
+    return saved.text.trim() === incoming.text.trim() && sameToolValue(saved.images ?? [], incoming.images ?? []);
+  }
   if (saved.text !== incoming.text) return false;
   if (saved.role === "tool") {
     return (saved.path ?? null) === (incoming.path ?? null) && sameToolValue(saved.args, incoming.args)

@@ -496,6 +496,7 @@ pub(crate) struct IdleProcess {
 }
 
 pub(crate) struct ResumeTurn {
+    pub user_event: Option<serde_json::Value>,
     pub run_id: String,
     pub session_id: String,
     pub payload: String,

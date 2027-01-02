@@ -71,7 +71,13 @@ async fn send_message_streams_events_end_to_end() {
         workspace.to_string_lossy().to_string(),
         None,
         "hi".to_string(),
-        Vec::new(),
+        vec![engine::PromptContribution {
+            id: "private".into(),
+            content: "hidden instructions".into(),
+            placement: engine::PromptPlacement::SystemTail,
+            visibility: "internal".into(),
+            persistence: "turn".into(),
+        }],
         None,
         None,
         None,
@@ -126,6 +132,16 @@ async fn send_message_streams_events_end_to_end() {
         "session event missing: {kinds:?}"
     );
     assert!(kinds.contains(&"delta"), "delta events missing: {kinds:?}");
+
+    let user: Vec<_> = collected
+        .iter()
+        .filter(|e| e["kind"] == "message" && e["data"]["role"] == "user")
+        .collect();
+    assert_eq!(user.len(), 1);
+    assert_eq!(user[0]["runId"], result.run_id);
+    assert_eq!(user[0]["data"]["text"], "hi");
+    assert_eq!(user[0]["seq"], 0);
+    assert_eq!(collected.first(), user.first().copied());
 
     let session_event = collected
         .iter()
@@ -399,7 +415,7 @@ async fn dropping_a_launch_releases_both_keys_and_preserves_later_reservations()
 #[tokio::test]
 async fn stop_during_launch_never_spawns_the_child_or_writes_a_prompt() {
     let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
-    let (app, _, workspace) = fake_claude_app(
+    let (app, events, workspace) = fake_claude_app(
         "cancel-before-spawn",
         "echo spawned > spawned\nread -r line\n",
     );
@@ -411,6 +427,8 @@ async fn stop_during_launch_never_spawns_the_child_or_writes_a_prompt() {
     drop(read);
     let result = pending.await;
     assert_eq!(result.err().as_deref(), Some("send cancelled"));
+    state.sink.flush();
+    assert!(events.lock().unwrap().is_empty());
     assert!(state.processes.0.lock().unwrap().is_empty());
     assert!(!workspace.join("spawned").exists());
 }

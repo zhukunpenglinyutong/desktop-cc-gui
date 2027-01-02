@@ -74,6 +74,14 @@ async fn codebuddy_reuses_idle_process_and_restarts_after_close_or_timeout() {
     let launch_count = || std::fs::read_to_string(&launches).unwrap().lines().count();
     send("buddy-1", None, "model-a").await;
     send("buddy-2", Some("buddy-session"), "model-a").await;
+    {
+        let events = events.lock().unwrap();
+        let mut turn = events.iter().filter(|e| e["runId"] == "buddy-2");
+        let first = turn.next().unwrap();
+        assert_eq!(first["sessionId"], "buddy-session");
+        assert_eq!(first["data"]["text"], "buddy-2");
+        assert!(!turn.any(|e| e["data"]["role"] == "user"));
+    }
     assert_eq!(launch_count(), 1);
     send("buddy-3", Some("buddy-session"), "model-b").await;
     assert_eq!(launch_count(), 2);
