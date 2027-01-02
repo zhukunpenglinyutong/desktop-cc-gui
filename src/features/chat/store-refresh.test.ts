@@ -346,6 +346,81 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     },
   );
 
+  it.each([["A"], ["A", "B"], ["AB"]].map(parts => ({ parts })))(
+    "reconciles a growing reply after the same tool call with saved $parts", async ({ parts }) => {
+      const sessionId = "growing-" + parts.join("-");
+      const event = { engine: "codex", sessionId, runId: sessionId };
+      const page = Promise.withResolvers<SessionPage>();
+      vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+      const loading = useChatStore.getState().selectSession(event.engine, sessionId, WS);
+      const tool = { role: "tool", text: "Read", toolCallId: "t" };
+      handleEngineEvents([
+        { ...event, seq: 1, kind: "message", data: tool },
+        { ...event, seq: 2, kind: "delta", data: "A" },
+        { ...event, seq: 3, kind: "message", data: { ...tool, patch: true, result: "ok" } },
+        { ...event, seq: 4, kind: "delta", data: "B" },
+      ], engineDeps());
+      page.resolve({ messages: [
+        { seq: 1, role: "assistant", text: "A", ts: null },
+        { seq: 2, role: "user", text: "prompt", ts: null },
+        { seq: 3, ...tool, ts: null },
+        ...parts.map((text, i) => ({ seq: 4 + i, role: "assistant", text, ts: null })),
+      ], nextBefore: null, subagentHistory: [] });
+      await loading;
+      handleEngineEvents([{ ...event, seq: 5, kind: "done", data: { usage: null } }], engineDeps());
+      expect(useChatStore.getState().bySession["codex/" + sessionId].messages).toMatchObject([
+        { text: "A" }, { text: "prompt" }, { ...tool, result: "ok" }, { text: "AB", live: false },
+      ]);
+    },
+  );
+
+  it("does not extend a similar reply from another call", async () => {
+    const event = { engine: "codex", sessionId: "other-call", runId: "other-call" };
+    const page = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+    const loading = useChatStore.getState().selectSession(event.engine, event.sessionId, WS);
+    const tool = { role: "tool", text: "Read", toolCallId: "new" };
+    handleEngineEvents([
+      { ...event, seq: 1, kind: "message", data: tool },
+      { ...event, seq: 2, kind: "delta", data: "AB" },
+    ], engineDeps());
+    page.resolve({ messages: [
+      { seq: 1, ...tool, toolCallId: "old", ts: null },
+      { seq: 2, role: "assistant", text: "A", ts: null },
+    ], nextBefore: null, subagentHistory: [] });
+    await loading;
+    handleEngineEvents([{ ...event, seq: 3, kind: "done", data: { usage: null } }], engineDeps());
+    expect(useChatStore.getState().bySession["codex/other-call"].messages).toMatchObject([
+      { toolCallId: "old" }, { text: "A" }, tool, { text: "AB" },
+    ]);
+  });
+
+  it.each([false, true])("keeps the reply across compaction when patch precedes page=%s", async (early) => {
+    const sessionId = "overlap-" + early;
+    const event = { engine: "pi", sessionId, runId: sessionId };
+    const page = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+    const loading = useChatStore.getState().selectSession(event.engine, sessionId, WS);
+    const tool = { role: "tool", text: "Read", toolCallId: "old" };
+    const patch = { ...event, seq: 2, kind: "message" as const, data: { ...tool, patch: true, result: "ok" } };
+    handleEngineEvents([{ ...event, seq: 1, kind: "delta", data: "OK" }], engineDeps());
+    if (early) handleEngineEvents([patch], engineDeps());
+    page.resolve({ messages: [
+      { seq: 1, ...tool, ts: null },
+      { seq: 2, role: "assistant", text: "OK", ts: null },
+      { seq: 3, role: COMPACT_SUMMARY_ROLE, text: "summary", ts: null },
+    ], nextBefore: null, subagentHistory: [] });
+    await loading;
+    if (!early) handleEngineEvents([patch], engineDeps());
+    handleEngineEvents([
+      { ...event, seq: 3, kind: "delta", data: ", done" },
+      { ...event, seq: 4, kind: "done", data: { usage: null } },
+    ], engineDeps());
+    expect(useChatStore.getState().bySession["pi/" + sessionId].messages).toMatchObject([
+      { ...tool, result: "ok" }, { text: "OK" }, { text: "summary" }, { text: "OK, done", live: false },
+    ]);
+  });
+
   it.each([false, true])("joins a live reply and question to the first page once (overlap=%s)", async (overlap) => {
     const sessionId = "observed-history";
     const key = "codex/" + sessionId;

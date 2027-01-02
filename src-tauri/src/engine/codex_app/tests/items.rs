@@ -20,6 +20,62 @@ fn progress(agent: &str, status: &str) -> Value {
     json!({ "details": { "progress": [{ "index": 0, "id": agent, "status": status }] } })
 }
 
+#[tokio::test]
+async fn subagent_progress_only_splits_distinct_message_items() {
+    for next in ["m1", "m2"] {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let mut send = |method: &str, params: Value| {
+            route(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({ "method": method, "params": params }),
+            );
+        };
+        let report = |kind: &str| {
+            json!({"item": {
+                "type": "subAgentActivity", "id": kind, "kind": kind, "agentThreadId": "agent-1"
+            }})
+        };
+        send("item/completed", report("started"));
+        send(
+            "item/agentMessage/delta",
+            json!({"itemId":"m1","delta":"Waiting."}),
+        );
+        if next == "m2" {
+            send(
+                "item/completed",
+                json!({"item":{"type":"agentMessage","id":"m1","text":"Waiting."}}),
+            );
+        }
+        send("item/completed", report("completed"));
+        send(
+            "item/agentMessage/delta",
+            json!({"itemId":next,"delta":"# Results"}),
+        );
+        let events = flushed(&core, &emitter);
+        let start = events.iter().position(|(kind, _)| kind == "delta").unwrap();
+        let mut expected: Vec<(String, Value)> = vec![
+            ("delta".into(), json!("Waiting.")),
+            (
+                "message".into(),
+                json!({
+                    "role": "tool", "text": "spawn_agent",
+                    "toolCallId": "subagent-agent-1", "patch": true,
+                    "result": progress("agent-1", "completed")
+                }),
+            ),
+        ];
+        if next == "m2" {
+            expected.push(("message".into(), json!({"role":"assistant","text":""})));
+        }
+        expected.push(("delta".into(), json!("# Results")));
+        assert_eq!(events[start..], expected);
+    }
+}
+
 /// What 0.170.0 sent for one spawned sub-agent: the parent thread reports
 /// it `started` and later `completed`, each as an item/started +
 /// item/completed pair. The agent gets one `spawn_agent` row, and the row

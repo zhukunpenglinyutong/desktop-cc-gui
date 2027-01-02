@@ -260,12 +260,21 @@ fn project_delta(
     else {
         return;
     };
+    let event = event(delta.to_string());
     // A completed item repeats streamed text. Remember its id so we do
     // not append the settled snapshot on top of the live row.
     if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+        // A progress patch can arrive within one item or between two.
+        // An empty assistant snapshot closes the previous stream without
+        // adding a bubble or replaying its text. Reasoning has its own ids.
+        if matches!(event, EngineEvent::Delta(_))
+            && streamed_item.as_deref().is_some_and(|prev| prev != item_id)
+        {
+            core.dispatch_event(state, crate::engine::assistant_message(String::new()));
+        }
         *streamed_item = Some(item_id.to_string());
     }
-    core.dispatch_event(state, event(delta.to_string()));
+    core.dispatch_event(state, event);
 }
 
 fn project_plan_draft(core: &TurnCore, state: &mut TurnState, params: &Value) {
