@@ -303,6 +303,23 @@ describe("large edit payloads", () => {
     }
   });
 
+  it("does not number the missing-newline marker as a source line", () => {
+    const patch = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file";
+    expect(previewEditLines({ patch }, Infinity)).toEqual({
+      lines: [
+        { type: "header", text: "@@ -1,2 +1,2 @@" },
+        { type: "ctx", text: "a", oldLineNo: 1, newLineNo: 1 },
+        { type: "del", text: "b", oldLineNo: 2 },
+        { type: "ctx", text: "\\ No newline at end of file" },
+        { type: "add", text: "c", newLineNo: 2 },
+        { type: "ctx", text: "\\ No newline at end of file" },
+      ],
+      total: 6,
+      addCount: 1,
+      delCount: 1,
+    });
+  });
+
   it("matches split-based parsing of generated patch rows", () => {
     const line = fc.constantFrom("", "  a", "-a", "+", "+中文🙂", "\t", "@@ broken", "@@ -40,3 +10,3 @@");
     fc.assert(fc.property(fc.array(line, { maxLength: 24 }), (input) => {

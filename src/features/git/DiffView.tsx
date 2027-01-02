@@ -219,8 +219,10 @@ function DiffContent({
         </div>
       ) : (
         <div className="py-1">
-          {lines.map((line) => (
-            <DiffLine key={`${line.oldNo ?? ""}-${line.newNo ?? ""}-${line.text}`} line={line} />
+          {/* Unnumbered rows (file headers, `\ No newline` markers) can repeat
+              their text, so the row position is the only stable key. */}
+          {lines.map((line, index) => (
+            <DiffLine key={index} line={line} />
           ))}
         </div>
       )}
@@ -353,7 +355,9 @@ function annotateDiff(lines: string[]): AnnotatedLine[] {
       inHunk = true;
       return { text, oldNo: null, newNo: null };
     }
-    if (!inHunk) return { text, oldNo: null, newNo: null };
+    // `\ No newline at end of file` annotates the line above it; it is not
+    // a line of either file.
+    if (!inHunk || text.startsWith("\\")) return { text, oldNo: null, newNo: null };
     if (text.startsWith("+")) return { text, oldNo: null, newNo: newLine++ };
     if (text.startsWith("-")) return { text, oldNo: oldLine++, newNo: null };
     return { text, oldNo: oldLine++, newNo: newLine++ };
