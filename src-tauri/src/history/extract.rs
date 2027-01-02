@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::Path;
 
+mod citations;
 mod claude;
 mod codebuddy;
 mod codex;
@@ -21,6 +22,7 @@ mod pi;
 mod qoder;
 mod summary;
 
+pub(super) use citations::visible_codex_answer;
 use claude::extract_claude_line;
 use codebuddy::extract_codebuddy_line;
 use codex::extract_codex_line;
@@ -36,7 +38,9 @@ use kimi::extract_kimi_line;
 use minimax::extract_minimax_line;
 use normalize::normalize_extracted_row;
 pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
-pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
+pub(super) use normalize::{
+    stale_frame_rows, strip_internal_prompt_tail, strip_recorded_internal_frames,
+};
 pub(super) use opencode::export_opencode_session;
 use opencode::{parse_opencode_session, scan_opencode_summary};
 use pi::extract_pi_family_line;
@@ -148,9 +152,17 @@ pub fn scan_summary_file(
         }
         extract(value)
     });
-    walk_lines(reader, &observing, accepted_internal_frames, |_, row| {
-        acc.accept(row)
-    })
+    walk_lines(
+        reader,
+        &observing,
+        accepted_internal_frames,
+        |_, mut row| {
+            if engine == "codex" && row.role == "assistant" {
+                row.text.truncate(visible_codex_answer(&row.text).len());
+            }
+            acc.accept(row)
+        },
+    )
     .map_err(|e| format!("read {}: {e}", path.display()))?;
     drop(observing);
     let mut summary = acc.finish();
@@ -218,6 +230,19 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'_> {
 /// assistant turn and `codex_import::Compaction` folds it onto its `compacted`.
 const COMPACT_SUMMARY_ROLE: &str = "__compact_summary__";
 
+fn replace_usage(previous: &mut Option<Value>, mut next: Option<Value>) {
+    if let (Some(window), Some(obj)) = (
+        previous
+            .as_ref()
+            .and_then(|v| v.get("model_context_window")),
+        next.as_mut().and_then(Value::as_object_mut),
+    ) {
+        obj.entry("model_context_window")
+            .or_insert_with(|| window.clone());
+    }
+    *previous = next;
+}
+
 fn wrapped_tag_only(text: &str, tag: &str) -> bool {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -243,11 +268,10 @@ fn walk_lines(
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
 ) -> std::io::Result<()> {
+    let mut pending = normalize::SplitFrame::default();
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
-            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
-                consume(line, row);
-            }
+            pending.accept(line, row, accepted_internal_frames, &mut consume);
         }
     };
     // Malformed JSON or non-UTF8 is a bad record. A stream error (including
@@ -278,6 +302,7 @@ fn walk_lines(
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
+    pending.flush(accepted_internal_frames, &mut consume);
     Ok(())
 }
 
@@ -400,6 +425,7 @@ struct LineRow {
     request_scope: usize,
     /// The native turn identity agrees with this command or compaction marker.
     confirmed_compact: bool,
+    assistant_phase: Option<String>,
     text: String,
     ts: Option<String>,
     path: Option<String>,
@@ -427,6 +453,7 @@ impl LineRow {
             role: role.to_string(),
             text,
             ts,
+            assistant_phase: None,
             ..Self::default()
         }
     }

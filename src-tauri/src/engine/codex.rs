@@ -528,10 +528,14 @@ impl Engine for CodexEngine {
                 };
                 match item.get("type").and_then(Value::as_str) {
                     Some("agent_message") => {
-                        if let Some(text) = item.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                out.push(super::assistant_message(text.to_string()));
-                            }
+                        let metadata = super::events::CodexAssistantMetadata::from_item(item);
+                        let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+                        if !text.is_empty() || metadata.memory_citation.is_some() {
+                            out.push(EngineEvent::CodexMessage {
+                                text: text.to_owned(),
+                                item_id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                                metadata,
+                            });
                         }
                     }
                     Some("reasoning") => {

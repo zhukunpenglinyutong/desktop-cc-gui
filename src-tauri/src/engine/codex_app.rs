@@ -75,6 +75,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::time::Instant;
 
 use super::codex_read_only;
+use super::events::CodexAssistantMetadata;
 use super::qoder_session::{teardown, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT};
 use super::{
     spawn_stderr_capture, BuiltCommand, EngineEvent, SendRequest, TurnCore, TurnState,
@@ -130,11 +131,10 @@ enum Handled {
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
-    /// Item id whose text already streamed as deltas. A completed
-    /// `agentMessage` repeats that text in full, and a `message` row appends as
-    /// a settled snapshot (the UI collapses the live row first), so replaying
-    /// it would print the answer twice. Same for reasoning.
-    streamed_message: Option<String>,
+    /// Completed items repeat streamed text and may add phase or citation metadata.
+    streamed_messages: HashSet<String>,
+    completed_messages: HashMap<String, CodexAssistantMetadata>,
+    message_phases: HashMap<String, String>,
     streamed_reasoning: Option<String>,
     /// Turn id from the start reply or an earlier `turn/started` notification.
     turn_id: Option<String>,

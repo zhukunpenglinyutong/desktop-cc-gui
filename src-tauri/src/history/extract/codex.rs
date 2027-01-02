@@ -139,6 +139,16 @@ fn message_rows(payload: &Value, ts: Option<String>, images: ImageMode) -> LineR
     if !user_row_is_visible(&text, !collected.is_empty()) {
         Vec::new()
     } else {
-        vec![collected.into_row(&role, text, ts)]
+        vec![LineRow {
+            assistant_phase: if role == "assistant" {
+                payload
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+            ..collected.into_row(&role, text, ts)
+        }]
     }
 }

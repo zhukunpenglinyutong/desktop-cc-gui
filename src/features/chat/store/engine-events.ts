@@ -19,6 +19,8 @@ import {
 } from "./stream";
 import type { ChatStore } from "../store";
 import {
+  captureBuffers,
+  flushCapturedText,
   pendingRuns,
   bufferedEarlyEvents,
   scheduleIncompleteHistoryReload,
@@ -41,6 +43,7 @@ import {
   onDelta,
   onThinking,
   onMessage,
+  onAssistantMetadata,
   onRetry,
   clearRetry,
   onCompaction,
@@ -432,6 +435,9 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
     case "message":
       onMessage(event, key, deps);
       break;
+    case "assistant_phase":
+      onAssistantMetadata(event, key, deps);
+      break;
     case "session":
       onSession(event, key, deps);
       break;
@@ -483,7 +489,9 @@ export function handleEngineEvents(
     if (!toolBatch) return;
     const { event, key, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+    const model = stampedModel(deps, event.engine, key);
+    if (tools.some(tool => !tool.patch)) flushCapturedText(event.runId, key, model);
+    appendToolMessages(deps.set, key, tools, model, !!captureBuffers.get(event.runId)?.text);
   };
   for (const event of events) {
     const data = event.kind === "message"

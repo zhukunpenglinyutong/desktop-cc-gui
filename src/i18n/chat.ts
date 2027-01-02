@@ -2,6 +2,12 @@ import type { Localize } from "./catalog";
 
 export function chatMessages(text: Localize) {
   return {
+    contextSummary: text("上下文摘要", "Context summary", "컨텍스트 요약"),
+    compactionCount: text("压缩 {{count}} 次", "Context compactions ×{{count}}", "컨텍스트 압축 ×{{count}}"),
+    processDetails: text("处理过程", "Work details", "작업 과정"),
+    memoryCitation: text("记忆引用", "Memory references", "기억 참조"),
+    memoryCitationRecords: text("引用记录 ID", "Reference record IDs", "참조 기록 ID"),
+    memoryCitationEmpty: text("无引用条目", "No reference entries", "참조 항목 없음"),
     processHistoryPages: text("过程历史分页", "Process history pages", "처리 기록 페이지"),
     processPreviousPage: text("上一页", "Previous page", "이전 페이지"),
     processNextPage: text("下一页", "Next page", "다음 페이지"),

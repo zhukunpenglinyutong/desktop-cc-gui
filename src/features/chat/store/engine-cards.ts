@@ -2,6 +2,7 @@ import { ipc, type Message, type QuestionSpec } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
 import { applyPlanDraft, applyPlanReview, patchPlanReview, updatePendingPlanReviews } from "./plan-review";
 import { errorText } from "@/lib/errors";
+import { captureBuffers, flushCapturedText } from "./engine-lifecycle";
 import i18n from "@/lib/i18n";
 import { planRevisionStatus } from "./turn-notice";
 import { EMPTY_SESSION, applyPendingStream, drainPending, patchSession, settleLiveRows } from "./stream";
@@ -326,6 +327,14 @@ function updateLiveMessages(
   transform: (messages: Message[]) => Message[] | null,
   review?: PlanReview,
 ) {
+  if (captureBuffers.get(event.runId)?.text) {
+    // A replay or an update of an existing card is not a new message.
+    const session = deps.get().bySession[key] ?? EMPTY_SESSION;
+    const preview = transform(session.messages);
+    if (preview && preview.length > session.messages.length) {
+      flushCapturedText(event.runId, key, session.activeModel ?? null, session.activeEffort ?? null);
+    }
+  }
   const pending = drainPending(key);
   deps.set((s) => {
     // A plan can arrive after done evicted the transcript. The card
@@ -334,10 +343,12 @@ function updateLiveMessages(
       ? { ...EMPTY_SESSION, historyEvicted: true }
       : EMPTY_SESSION);
     const base = applyPendingStream(cur, pending, s.models[event.engine]);
-    const next = transform(settleLiveRows(base));
+    const next = transform(base);
     if (!next && !pending) return s;
+    // Only inserting a new card ends the current assistant segment.
+    const messages = next && next.length > base.length ? settleLiveRows(next) : next ?? base;
     return {
-      bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } },
+      bySession: { ...s.bySession, [key]: { ...cur, messages } },
       ...(next && review && {
         pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, [review], cur.planReviewResume),
       }),

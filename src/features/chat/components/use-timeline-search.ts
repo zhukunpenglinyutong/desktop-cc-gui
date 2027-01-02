@@ -146,9 +146,20 @@ function useSearchMatches(rows: TimelineRow[], {
   const processMatch = useMemo(() => {
     if (currentSearchRow === null) return undefined;
     const row = rows[currentSearchRow];
+    const match = searchMatches[safeCursor];
+    if (row.kind === "curtain" && row.summary) {
+      return { first: 0, last: 0, start: match.start, end: match.end, occurrence: currentRowOccurrence };
+    }
     if (row.kind !== "process") return undefined;
-    return processMatchRange(row.items, searchMatches[safeCursor]);
-  }, [currentSearchRow, rows, safeCursor, searchMatches]);
+    const range = processMatchRange(row.items, match);
+    if (!range) return undefined;
+    const itemStart = match.start - range.start;
+    let occurrence = 0;
+    for (let i = safeCursor - 1; i >= safeCursor - currentRowOccurrence && searchMatches[i].start >= itemStart; i--) {
+      occurrence++;
+    }
+    return { ...range, occurrence };
+  }, [currentSearchRow, currentRowOccurrence, rows, safeCursor, searchMatches]);
   const currentSearchItem = processMatch?.first;
   const processSearchTarget = useMemo<ProcessSearchTarget | undefined>(
     () => !navigateSearch || currentSearchItem === undefined ? undefined : {

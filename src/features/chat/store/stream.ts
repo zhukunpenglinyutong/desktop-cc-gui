@@ -2,6 +2,7 @@ import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
+import { observedReply, patchReply } from "./observed-reply";
 import type { ResponseCheckState } from "../response-check";
 
 export { sameToolValue, type ToolMessageInput } from "./tool-patches";
@@ -416,8 +417,19 @@ export function cancelPendingQuestions(messages: Message[], runIds?: readonly st
  * and merge with the previous part when the kind matches. */
 interface StreamPart {
   kind: "delta" | "thinking";
+  startsSnapshot?: boolean;
   text: string;
+  assistantItemKey?: string;
+  assistantPhase?: string;
+  memoryCitation?: Message["memoryCitation"];
 }
+export type AssistantItem = {
+  itemKey?: string;
+  phase?: string;
+  memoryCitation?: Message["memoryCitation"];
+  snapshot?: boolean;
+  displayed?: boolean;
+};
 interface PendingStream {
   model: string | null;
   effort?: string | null;
@@ -444,7 +456,7 @@ export function rememberReplyOverlap(marker: Message, overlap: ReplyOverlap) {
   tentativeReplies.set(marker, overlap);
 }
 
-function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
+function resumeAfterCompaction(messages: Message[], turn: number, part: StreamPart): Message[] {
   // A historical plan may have loaded after the transcript. Live plan
   // requests settle the segment, which the live check below still enforces.
   let end = messages.length;
@@ -452,16 +464,22 @@ function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
   if (!end) return messages;
   const pair = tentativeReplies.get(messages[end - 1]);
   if (!pair) return messages;
+  const last = pair.live[pair.live.length - 1];
+  if (last.assistantItemKey || part.assistantItemKey) {
+    if (last.assistantItemKey !== part.assistantItemKey || part.kind !== "delta") return messages;
+    if (last.assistantPhase && part.assistantPhase && last.assistantPhase !== part.assistantPhase) return messages;
+  }
   const start = end - pair.distance;
   if (start < 0 || pair.live.some((row, i) => {
     const current = messages[start + i];
     return !current.live || current.observedTurn !== turn || row.observedTurn !== turn ||
+      current.assistantItemKey !== row.assistantItemKey ||
       current.text !== row.text || current.role !== row.role;
   })) return messages;
   const out = messages.slice();
   for (const [i, row] of pair.live.entries()) {
     const current = messages[start + i];
-    out.push({ ...row, model: current.model, seq: out[out.length - 1].seq + 1 });
+    out.push({ ...(observedReply(current) ?? row), model: current.model, seq: out[out.length - 1].seq + 1 });
     out[start + i] = current.seq === pair.saved[i].seq ? pair.saved[i] : { ...pair.saved[i], seq: current.seq };
   }
   return out;
@@ -489,19 +507,22 @@ export function applyStreamParts(
   effort: string | null = null,
   observedTurn?: number,
 ): Message[] {
-  const base = observedTurn != null && parts.some(part => part.text)
-    ? resumeAfterCompaction(messages, observedTurn)
+  const first = parts.find(part => part.text);
+  const base = observedTurn != null && first
+    ? resumeAfterCompaction(messages, observedTurn, first)
     : messages;
   let out = base;
   for (const part of parts) {
-    if (!part.text) continue;
+    if (!part.text && !part.memoryCitation) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
     // Scan back over live rows (the other channel) to this channel's row;
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
       if (out[i].live && out[i].observedTurn === observedTurn) {
+        if (role === "thinking" && out[i].assistantItemKey) break;
         if (out[i].role === role) {
+          if (role === "assistant" && (part.startsSnapshot || out[i].assistantItemKey !== part.assistantItemKey)) break;
           target = i;
           break;
         }
@@ -509,10 +530,25 @@ export function applyStreamParts(
         break;
       }
     }
+    if (part.memoryCitation && part.assistantItemKey) {
+      // A plugin may release an older item's tail after an intervening row.
+      // Move its citation with the tail so only the final fragment shows it.
+      let previous = out.length - 1;
+      while (previous >= 0 && !(out[previous].assistantItemKey === part.assistantItemKey && out[previous].memoryCitation)) previous--;
+      if (previous >= 0 && previous !== target) {
+        if (out === messages) out = messages.slice();
+        const { memoryCitation: _, ...earlier } = out[previous];
+        out[previous] = earlier;
+      }
+    }
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      out[target] = patchReply(last, {
+        text: last.text + part.text,
+        ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}),
+        ...(part.memoryCitation ? { memoryCitation: part.memoryCitation } : {}),
+      });
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
@@ -525,6 +561,9 @@ export function applyStreamParts(
       live: true,
       ...(observedTurn != null && { observedTurn }),
       ...(role === "assistant" ? { model, effort } : {}),
+      ...(part.assistantItemKey ? { assistantItemKey: part.assistantItemKey } : {}),
+      ...(part.assistantPhase ? { assistantPhase: part.assistantPhase } : {}),
+      ...(part.memoryCitation ? { memoryCitation: part.memoryCitation } : {}),
     });
   }
   if (out !== base) {
@@ -553,7 +592,7 @@ export function applyPendingStream(
  * live. Rows stop growing once their segment is over (tool start, turn end). */
 export function settleLiveRows(messages: Message[]): Message[] {
   if (!messages.some((m) => m.live)) return messages;
-  return messages.map((m) => (m.live ? { ...m, live: false } : m));
+  return messages.map((m) => (m.live ? patchReply(m, { live: false }) : m));
 }
 
 export function bufferStreamPart(
@@ -562,13 +601,24 @@ export function bufferStreamPart(
   text: string,
   model: string | null,
   effort: string | null = null,
+  assistant?: AssistantItem,
 ) {
   const pending = pendingStreams.get(key) ?? { model, effort, parts: [] };
   if (!pending.model && model) pending.model = model;
   if (!pending.effort && effort) pending.effort = effort;
   const last = pending.parts[pending.parts.length - 1];
-  if (last?.kind === kind) last.text += text;
-  else pending.parts.push({ kind, text });
+  const startsSnapshot = assistant?.snapshot && !assistant.displayed;
+  if (assistant?.snapshot) assistant.displayed = true;
+  if (!startsSnapshot && last?.kind === kind && last.assistantItemKey === assistant?.itemKey) {
+    last.text += text;
+    if (assistant?.phase) last.assistantPhase = assistant.phase;
+    if (assistant?.memoryCitation) last.memoryCitation = assistant.memoryCitation;
+  } else {
+    pending.parts.push({
+      kind, text, ...(startsSnapshot && { startsSnapshot }),
+      assistantItemKey: assistant?.itemKey, assistantPhase: assistant?.phase, memoryCitation: assistant?.memoryCitation,
+    });
+  }
   pendingStreams.set(key, pending);
 }
 
@@ -632,6 +682,7 @@ export function appendToolMessages<T extends BySessionSlice>(
   key: string,
   batch: ToolMessageInput[],
   model: string | null,
+  capturing = false,
 ) {
   if (batch.length === 0) return;
   const pending = drainPending(key);
@@ -641,6 +692,10 @@ export function appendToolMessages<T extends BySessionSlice>(
     const joined = joinCodexPatches(messages, batch);
     if (joined) messages = joined.messages;
     const tools = joined?.remaining ?? batch;
+    const tail = messages.at(-1);
+    const continuing = tail?.role === "assistant" && tail.live && (tail.assistantItemKey || capturing)
+      && tools.every(tool => tool.patch);
+    const settleUntil = messages.length - (continuing ? 1 : 0);
     let interactionsIntact = !joined;
     let receipts: Map<string, ToolMessageInput> | undefined;
     const writable = () => {
@@ -654,7 +709,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     // pending stream was drained. Starts alone need no lookup tables.
     for (let i = patches?.start ?? settled; i < messages.length; i++) {
       const message = messages[i];
-      if (i >= settled && message.live) {
+      if (i >= settled && i < settleUntil && message.live) {
         if (message.role === "question" || message.role === "grant") interactionsIntact = false;
         writable();
         messages[i] = { ...message, live: false };
@@ -699,10 +754,11 @@ export function appendToolMessages<T extends BySessionSlice>(
         messages[index] = updated;
       }
     }
-    // The verified sequence prefix never extends beyond the settled rows.
+    // A status patch does not end the current identified assistant item.
+    const settledCount = continuing ? settleUntil : messages.length;
     toolPrefixes.set(messages, {
-      settled: messages.length,
-      ordered: patches ? (patches.ordered ? messages.length : 0) : prefix?.ordered ?? 0,
+      settled: settledCount,
+      ordered: patches ? (patches.ordered ? settledCount : 0) : prefix?.ordered ?? 0,
     });
     if (messages === prev.messages && !receipts) return s;
     // A legacy tied seq can patch more than the matching tool row.

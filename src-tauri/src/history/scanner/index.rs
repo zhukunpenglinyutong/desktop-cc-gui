@@ -161,7 +161,7 @@ fn prefetch_stat_keys(
                 };
                 let stale_compaction = match tier1.compaction_version.as_deref() {
                     Some(COMPACTION_VERSION) => false,
-                    Some("1") => indexed.engine == "codex",
+                    Some("1" | "2") => indexed.engine == "codex",
                     _ => {
                         matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
                             || (indexed.engine == "claude"

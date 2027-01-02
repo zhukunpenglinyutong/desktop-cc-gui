@@ -92,6 +92,7 @@ fn user_message(seq: i64, text: &str) -> crate::history::Message {
     crate::history::Message {
         seq,
         role: "user".into(),
+        assistant_phase: None,
         text: text.into(),
         ts: None,
         path: None,

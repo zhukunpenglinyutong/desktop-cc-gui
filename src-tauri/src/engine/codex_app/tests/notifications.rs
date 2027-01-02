@@ -67,6 +67,143 @@ async fn model_reroute_reports_the_served_model() {
 }
 
 #[tokio::test]
+async fn codex_message_phase_follows_item_lifecycle() {
+    let (core, _registry, emitter) = test_core();
+    let mut state = TurnState::new(None);
+    let mut view = TurnView::default();
+    let frames = [
+        json!({ "method": "item/started", "params": { "item": { "id": "m1", "type": "agentMessage", "phase": "commentary" } } }),
+        json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m1", "delta": "Checking" } }),
+        json!({ "method": "item/started", "params": { "item": { "id": "m2", "type": "agentMessage" } } }),
+        json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m2", "delta": "Answer" } }),
+        json!({ "method": "item/completed", "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Checking", "phase": "commentary" } } }),
+        json!({ "method": "item/completed", "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Answer", "phase": "final_answer" } } }),
+        json!({ "method": "item/completed", "params": { "item": { "id": "m1", "type": "agentMessage", "text": "Checking", "phase": "commentary" } } }),
+        json!({ "method": "item/completed", "params": { "item": { "id": "m2", "type": "agentMessage", "text": "Answer", "phase": "final_answer" } } }),
+        json!({ "method": "item/completed", "params": { "item": { "id": "m3", "type": "agentMessage", "text": "Snapshot", "phase": "final_answer" } } }),
+        json!({ "method": "item/completed", "params": { "item": { "id": "m3", "type": "agentMessage", "text": "Snapshot", "phase": "final_answer" } } }),
+    ];
+    for frame in frames {
+        route(&core, &mut state, &mut view, &frame);
+    }
+    core.sink.flush();
+    let events: Vec<Value> = emitter
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+        .collect();
+
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert_eq!(events[0]["kind"], "delta");
+    assert_eq!(events[0]["data"], "Checking");
+    assert_eq!(events[0]["assistantItemId"], "m1");
+    assert_eq!(events[0]["assistantPhase"], "commentary");
+    assert_eq!(events[1]["kind"], "delta");
+    assert_eq!(events[1]["data"], "Answer");
+    assert_eq!(events[1]["assistantItemId"], "m2");
+    assert!(events[1].get("assistantPhase").is_none());
+    assert_eq!(events[2]["kind"], "assistant_phase");
+    assert_eq!(
+        events[2]["data"],
+        json!({ "itemId": "m1", "phase": "commentary" })
+    );
+    assert_eq!(events[3]["kind"], "assistant_phase");
+    assert_eq!(
+        events[3]["data"],
+        json!({ "itemId": "m2", "phase": "final_answer" })
+    );
+    assert_eq!(events[4]["kind"], "message");
+    assert_eq!(
+        events[4]["data"],
+        json!({ "role": "assistant", "text": "Snapshot" })
+    );
+    assert_eq!(events[4]["assistantItemId"], "m3");
+    assert_eq!(events[4]["assistantPhase"], "final_answer");
+}
+
+#[tokio::test]
+async fn codex_memory_citations_follow_streamed_and_complete_items() {
+    let (core, _registry, emitter) = test_core();
+    let mut state = TurnState::new(None);
+    let mut view = TurnView::default();
+    let citation = |path: &str| {
+        json!({
+            "entries": [{ "path": path, "lineStart": 2, "lineEnd": 4, "note": "note" }],
+            "threadIds": ["11111111-1111-4111-8111-111111111111"],
+        })
+    };
+    let answer_source = citation("MEMORY.md");
+    let other_source = citation("rollout_summaries/other.md");
+    let completed = |id: &str, text: &str, phase: Option<&str>, source: &Value| {
+        let mut item = json!({
+            "id": id, "type": "agentMessage", "text": text, "memoryCitation": source,
+        });
+        if let Some(phase) = phase {
+            item["phase"] = json!(phase);
+        }
+        json!({ "method": "item/completed", "params": { "item": item } })
+    };
+
+    for (id, text) in [("answer", "Answer"), ("other", "Other")] {
+        let delta = json!({
+            "method": "item/agentMessage/delta", "params": { "itemId": id, "delta": text },
+        });
+        route(&core, &mut state, &mut view, &delta);
+    }
+    let completions = [
+        completed("other", "Other", None, &other_source),
+        completed("answer", "Answer", Some("final_answer"), &answer_source),
+        completed("snapshot", "Snapshot", Some("final_answer"), &answer_source),
+        completed("sources", "", None, &other_source),
+    ];
+    for event in completions.iter().chain(completions.iter()) {
+        route(&core, &mut state, &mut view, event);
+    }
+    core.sink.flush();
+    let events: Vec<Value> = emitter
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|batch| serde_json::from_str::<Vec<Value>>(batch).unwrap())
+        .collect();
+
+    assert_eq!(events.len(), 6, "{events:?}");
+    for (event, (id, text)) in events[..2]
+        .iter()
+        .zip([("answer", "Answer"), ("other", "Other")])
+    {
+        assert_eq!(event["kind"], "delta");
+        assert_eq!(event["assistantItemId"], id);
+        assert_eq!(event["data"], text);
+    }
+    for (event, (id, source)) in events[2..4]
+        .iter()
+        .zip([("other", &other_source), ("answer", &answer_source)])
+    {
+        assert_eq!(event["kind"], "assistant_phase");
+        assert_eq!(event["data"]["itemId"], id);
+        assert_eq!(&event["data"]["memoryCitation"], source);
+    }
+    assert!(events[2]["data"]["phase"].is_null());
+    assert_eq!(events[3]["data"]["phase"], "final_answer");
+    for (event, (id, text, source)) in events[4..].iter().zip([
+        ("snapshot", "Snapshot", &answer_source),
+        ("sources", "", &other_source),
+    ]) {
+        assert_eq!(event["kind"], "message");
+        assert_eq!(event["assistantItemId"], id);
+        assert_eq!(event["data"]["role"], "assistant");
+        assert_eq!(event["data"]["text"], text);
+        assert_eq!(&event["data"]["memoryCitation"], source);
+    }
+    assert_eq!(events[4]["assistantPhase"], "final_answer");
+    assert!(events[5]["assistantPhase"].is_null());
+}
+
+#[tokio::test]
 async fn a_streamed_message_is_not_repeated_by_its_completed_item() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);

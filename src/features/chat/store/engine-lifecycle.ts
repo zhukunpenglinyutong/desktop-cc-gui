@@ -2,7 +2,7 @@ import type { LaunchSelection } from "./selection-persistence";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { sessionForHistoryKey } from "./session-utils";
-import { runRouting } from "./stream";
+import { runRouting, bufferStreamPart, type AssistantItem } from "./stream";
 import type { RegisteredInternalMessageCapture } from "@/features/plugins/runtime/hooks";
 import {
   dispatchAfterTurn,
@@ -33,13 +33,17 @@ interface RunLifecycle {
   deferredAfterTurn?: AfterTurnEvent;
 }
 
+type AssistantChunk = { text: string; assistant?: AssistantItem };
+
 interface CaptureBuffer {
   lifecycle: RunLifecycle;
   text: string;
+  /** End offsets of the assistant items contributing to the unconsumed text. */
+  sources: { end: number; assistant?: AssistantItem }[];
 }
 
 export const runLifecycles = new Map<string, RunLifecycle>();
-const captureBuffers = new Map<string, CaptureBuffer>();
+export const captureBuffers = new Map<string, CaptureBuffer>();
 /** Placeholder id -> lifecycle awaiting its real run id. A fast engine can
  * emit session/delta/done before the send resolves, so the lifecycle is
  * registered under the requested id. Only the send result may change that id. */
@@ -91,7 +95,8 @@ export function bufferEarlyEvent(event: ChatEngineEvent): void {
   }
   batch.bytes += size;
   const last = buffered.at(-1);
-  if (last?.kind === event.kind &&
+  if (last?.kind === event.kind && last.assistantItemId === event.assistantItemId &&
+      last.assistantPhase === event.assistantPhase &&
       (event.kind === "delta" || event.kind === "thinking") &&
       typeof last.data === "string" && typeof event.data === "string" && last.data.length < 64 * 1024) {
     buffered[buffered.length - 1] = { ...event, data: last.data + event.data };
@@ -156,7 +161,7 @@ export function registerPendingRunLifecycle(
   lifecycle.acceptedFrames = [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
-  captureBuffers.set(placeholderId, { lifecycle, text: "" });
+  captureBuffers.set(placeholderId, { lifecycle, text: "", sources: [] });
   pendingRuns.set(placeholderId, lifecycle);
   return (sessionId) => {
     if (lifecycle.launchSettled) return;
@@ -340,29 +345,49 @@ function partialFrameStart(rest: string, captures: RegisteredInternalMessageCapt
   return split;
 }
 
-function processCaptureBuffer(runId: string, flush: boolean): string {
+export function filterAssistantChunks(runId: string, text: string, assistant?: AssistantItem, flush = false): AssistantChunk[] {
   const state = captureBuffers.get(runId);
-  if (!state) return "";
-  // No capture registered for this run (the default when no plugin asked for
-  // one): nothing can ever be a hidden frame, so the buffered text is visible
-  // as-is. Returning it here — and clearing it — keeps deltas flowing; the
-  // frame scanner below would otherwise hold the text forever.
-  if (state.lifecycle.captures.length === 0) {
-    const visible = state.text;
-    state.text = "";
-    return visible;
+  if (!state?.lifecycle.captures.length) return text ? [{ text, assistant }] : [];
+  if (text) {
+    state.text += text;
+    const last = state.sources.at(-1);
+    if (last && !last.assistant?.snapshot && !assistant?.snapshot &&
+        last.assistant?.itemKey === assistant?.itemKey && last.assistant?.phase === assistant?.phase) {
+      last.end = state.text.length;
+    } else {
+      state.sources.push({ end: state.text.length, assistant });
+    }
   }
-  let visible = "";
+  const visible: AssistantChunk[] = [];
   let rest = state.text;
+  let sourceIndex = 0;
+  // A tag can span messages. Only accepted tag bytes are hidden. Every
+  // visible slice retains its original item, including a flushed partial tag.
+  const emit = (from: number, to: number, accepted = false) => {
+    const offset = state.text.length - rest.length;
+    let pos = offset + from;
+    const limit = offset + to;
+    while (pos < limit) {
+      while (state.sources[sourceIndex].end <= pos) sourceIndex++;
+      const source = state.sources[sourceIndex];
+      const end = Math.min(source.end, limit);
+      // A captured item may consist entirely of hidden text yet still own
+      // a citation. Release that item in source order when its end is known.
+      if (!accepted || (end === source.end && source.assistant?.memoryCitation && !source.assistant.displayed)) {
+        visible.push({ text: accepted ? "" : state.text.slice(pos, end), assistant: source.assistant });
+      }
+      pos = end;
+    }
+  };
   while (rest) {
     const selected = firstFrame(rest, state.lifecycle.captures);
     if (!selected) {
       const split = flush ? rest.length : partialFrameStart(rest, state.lifecycle.captures);
-      visible += rest.slice(0, split);
+      emit(0, split);
       rest = rest.slice(split);
       break;
     }
-    visible += rest.slice(0, selected.index);
+    emit(0, selected.index);
     const contentStart = selected.index + selected.open.length;
     const closeIndex = rest.indexOf(selected.close, contentStart);
     if (closeIndex < 0) {
@@ -377,7 +402,7 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
       // frame can never be accepted, so release it instead of holding the rest
       // of the turn behind one unterminated tag.
       if (flush || pendingUnits > selected.capture.capture.maxBytes) {
-        visible += rest;
+        emit(0, rest.length);
         rest = "";
       }
       break;
@@ -393,8 +418,9 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
     const frameEnd = closeIndex + selected.close.length;
     const frame = rest.slice(selected.index, frameEnd);
     if (!acceptsCapture(selected.capture.capture, payload, bytes) || !isInternalMessageCaptureActive(selected.capture)) {
-      visible += frame;
+      emit(selected.index, frameEnd);
     } else {
+      emit(selected.index, frameEnd, true);
       const lifecycle = state.lifecycle;
       (lifecycle.acceptedFrames ??= []).push(frame);
       persistAcceptedFrames(lifecycle);
@@ -412,19 +438,27 @@ function processCaptureBuffer(runId: string, flush: boolean): string {
     }
     rest = rest.slice(frameEnd);
   }
-  state.text = rest;
+  const consumed = state.text.length - rest.length;
+  if (consumed) {
+    state.sources = state.sources.filter(source => source.end > consumed);
+    for (const source of state.sources) source.end -= consumed;
+    state.text = rest;
+  }
   return visible;
 }
 
 export function filterInternalFrameDelta(runId: string, text: string): string {
-  const state = captureBuffers.get(runId);
-  if (!state) return text;
-  state.text += text;
-  return processCaptureBuffer(runId, false);
+  return filterAssistantChunks(runId, text).map(chunk => chunk.text).join("");
 }
 
 export function flushInternalFrameDelta(runId: string): string {
-  return processCaptureBuffer(runId, true);
+  return filterAssistantChunks(runId, "", undefined, true).map(chunk => chunk.text).join("");
+}
+
+export function flushCapturedText(runId: string, key: string, model: string | null, effort: string | null = null) {
+  for (const chunk of filterAssistantChunks(runId, "", undefined, true)) {
+    bufferStreamPart(key, "delta", chunk.text, model, effort, chunk.assistant);
+  }
 }
 
 export function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFact): void {

@@ -32,7 +32,8 @@ pub(super) const TITLE_VERSION: &str = "15-codex-1673";
 /// with changed extraction, independently of the older title migrations.
 /// v2 changes only Codex's turn matching. Earlier upgrades still need the
 /// original Pi/OMP/Claude migration, including installs without a stamp.
-const COMPACTION_VERSION: &str = "2";
+// v3 rebuilds Codex summaries independently of the title migration.
+const COMPACTION_VERSION: &str = "3";
 
 // ==================== Scan ====================
 

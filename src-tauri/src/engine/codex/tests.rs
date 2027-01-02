@@ -416,6 +416,41 @@ fn parse(line: &str) -> Vec<EngineEvent> {
     out
 }
 
+#[test]
+fn exec_assistant_item_preserves_structured_citation() {
+    let input = serde_json::json!({
+        "type": "item.completed",
+        "item": {
+            "id": "answer", "type": "agent_message", "text": "Answer", "phase": "final_answer",
+            "memory_citation": {
+                "entries": [{ "path": "MEMORY.md", "line_start": 2, "line_end": 4, "note": "source" }],
+                "rollout_ids": ["abc"]
+            }
+        }
+    });
+    let events = parse(&input.to_string());
+    let [EngineEvent::CodexMessage {
+        text,
+        item_id,
+        metadata,
+    }] = events.as_slice()
+    else {
+        panic!("expected one assistant message, got {events:?}");
+    };
+    assert_eq!(text, "Answer");
+    assert_eq!(item_id.as_deref(), Some("answer"));
+    assert_eq!(
+        serde_json::json!(metadata),
+        serde_json::json!({
+            "phase": "final_answer",
+            "memoryCitation": {
+                "entries": [{ "path": "MEMORY.md", "lineStart": 2, "lineEnd": 4, "note": "source" }],
+                "threadIds": ["abc"]
+            }
+        })
+    );
+}
+
 /// Captured live from `codex exec --json` against a mock endpoint that
 /// drops the SSE stream: codex announces every retry as an `error` event
 /// and only `turn.failed` ends the turn. Handling these as terminal

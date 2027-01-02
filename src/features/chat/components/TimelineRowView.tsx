@@ -1,11 +1,41 @@
-import { memo } from "react";
+import { useState, useEffect, memo } from "react";
 import { useTranslation } from "react-i18next";
 import { type TimelineRow } from "./timeline-rows";
-import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { ProcessDisclosure, ProcessTextSection, type ProcessExpansionChoices, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { displayMessageText, memoryCitationOf } from "../codex-memory-citation";
+import type { Message } from "@/lib/ipc";
 import { pluginIdFromRegistryKey, timelineRowRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import type { ForkAnchorTarget } from "./timeline-fork-anchors";
 import { MessageRow } from "./TimelineMessage";
+
+function CodexSummaryCurtain({ message, workspacePath, searchKey }: {
+  message: Message;
+  workspacePath: string;
+  searchKey?: string;
+}) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(searchKey !== undefined);
+  useEffect(() => {
+    if (searchKey !== undefined) setExpanded(true);
+  }, [searchKey]);
+  return (
+    <>
+      <button type="button" className="block w-full cursor-pointer" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <CompactionCurtain state="done" />
+      </button>
+      {expanded && (
+        <ProcessTextSection
+          title={t("chat.contextSummary")}
+          text={displayMessageText(message, "codex")}
+          citation={memoryCitationOf(message, "codex")}
+          workspacePath={workspacePath}
+          itemIndex={0}
+        />
+      )}
+    </>
+  );
+}
 
 type TimelineRowProps = {
   row: TimelineRow;
@@ -28,6 +58,7 @@ type TimelineRowProps = {
   /** True keeps completed replies' metadata visible without hover (设置 → 通用 → 行为). */
   alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
+  processChoices?: ProcessExpansionChoices;
   searchTarget?: ProcessSearchTarget;
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
    *  消息列表：它在每次流式 flush 时都是新数组，行级 `memo` 会全部失效。 */
@@ -49,6 +80,7 @@ export const TimelineRowView = memo(function TimelineRowView({
   thinkingDefaultCollapsed,
   alwaysShowReplyDetails,
   seenTools,
+  processChoices,
   searchTarget,
   forkAnchor,
   sessionRemote,
@@ -69,6 +101,9 @@ export const TimelineRowView = memo(function TimelineRowView({
     );
   }
   if (row.kind === "curtain") {
+    if (row.summary?.text.trim()) {
+      return <CodexSummaryCurtain message={row.summary} workspacePath={workspacePath} searchKey={searchTarget?.requestKey} />;
+    }
     return <CompactionCurtain state={row.done ? "done" : activeCompactCommand ? "active" : "requested"} />;
   }
   // Every process run — thinking, tools, or both — folds into the same
@@ -83,8 +118,9 @@ export const TimelineRowView = memo(function TimelineRowView({
         answered={answered}
         thinkingAutoCollapse={thinkingAutoCollapse}
         thinkingDefaultCollapsed={thinkingDefaultCollapsed}
-        processId={row.firstSeq}
+        processId={row.identitySeq ?? row.firstSeq}
         seenTools={seenTools}
+        choices={processChoices}
         searchTarget={searchTarget}
         workspacePath={workspacePath}
       />
@@ -93,6 +129,9 @@ export const TimelineRowView = memo(function TimelineRowView({
   return (
     <MessageRow
       message={row.message}
+      displayText={row.displayText}
+      citation={row.citation}
+      citationStats={row.citationStats}
       workspacePath={workspacePath}
       turnFinal={row.turnFinal}
       turnLive={turnLive}

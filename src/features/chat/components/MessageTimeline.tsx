@@ -144,7 +144,7 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
   visible: boolean;
   workspacePath: string;
 }) {
-  const { rows, currentRows, forkAnchors, seenTools, lastProcessKey, processAnswered, turnLive, turnStartSeq, compactCommandSeq } = model;
+  const { rows, currentRows, forkAnchors, seenTools, codex, processChoices, lastProcessKey, processAnswered, turnLive, turnStartSeq, compactCommandSeq } = model;
   const { thinkingAutoCollapse, thinkingDefaultCollapsed, alwaysShowReplyDetails, wideLayout, sessionRemote, forkPending } = options;
   const { currentSearchRow, processSearchTarget } = search;
   return (
@@ -156,6 +156,11 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
       {virtualizer.getVirtualItems().map((item) => {
         const isTail = item.index >= rows.length;
         const row = currentRows[item.index];
+        const codexProcess = codex && row?.kind === "process";
+        const rowTurnLive = codexProcess
+          ? turnLive && turnStartSeq !== null && row.lastSeq >= turnStartSeq
+          : turnLive;
+        const activeCodexProcess = codexProcess && rowTurnLive;
         return (
           <div
             key={item.key}
@@ -182,17 +187,18 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
                 row={row}
                 activeCompactCommand={row.kind === "curtain" && row.seq === compactCommandSeq}
                 workspacePath={workspacePath}
-                turnLive={turnLive}
+                turnLive={rowTurnLive}
                 turnStartSeq={turnStartSeq}
                 autoExpand={
-                  rowKey(rows[item.index]) === lastProcessKey ||
+                  (codexProcess ? activeCodexProcess || !thinkingAutoCollapse : rowKey(row!) === lastProcessKey) ||
                   item.index === currentSearchRow
                 }
-                answered={processAnswered[item.index]}
+                answered={activeCodexProcess ? false : processAnswered[item.index]}
                 thinkingAutoCollapse={thinkingAutoCollapse}
                 thinkingDefaultCollapsed={thinkingDefaultCollapsed}
                 alwaysShowReplyDetails={alwaysShowReplyDetails}
                 seenTools={seenTools}
+                processChoices={codexProcess ? processChoices : undefined}
                 searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
                 forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
                 sessionRemote={sessionRemote}

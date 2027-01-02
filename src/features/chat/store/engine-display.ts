@@ -1,4 +1,10 @@
+import { patchReply, separateReply } from "./observed-reply";
+import type { AssistantItem } from "./stream";
+import type { CodexMemoryCitation } from "@/lib/ipc";
+import { displayMessageText } from "../codex-memory-citation";
+import { captureBuffers, filterAssistantChunks, flushCapturedText } from "./engine-lifecycle";
 import { sessionKey } from "./persistence";
+import { codexMessageFields } from "./codex-message-fields";
 import {
   EMPTY_SESSION,
   applyPendingStream,
@@ -14,7 +20,6 @@ import {
   updatePendingStreamModel,
 } from "./stream";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
-import { filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-lifecycle";
 
 /** Rows and the ledger describe this turn, not the next picker selection.
  * activeModel is seeded on send and updated by engine reports; it may be a
@@ -67,7 +72,7 @@ export function applyModelDisplay(
     let messages = cur.messages;
     if (messages.some((m) => m.role === "assistant" && m.live)) {
       messages = messages.map((m) =>
-        m.role === "assistant" && m.live ? { ...m, model } : m,
+        m.role === "assistant" && m.live ? patchReply(m, { model }) : m,
       );
     }
     return {
@@ -236,6 +241,11 @@ export function dropStreamDisplayContext(runId: string) {
   streamDisplayContexts.delete(runId);
 }
 
+function assistantMetadata(event: ChatEngineEvent): AssistantItem | undefined {
+  const fields = codexMessageFields(event);
+  return fields && { itemKey: fields.assistantItemKey, phase: fields.assistantPhase };
+}
+
 export function onDelta(
   event: ChatEngineEvent,
   key: string,
@@ -245,8 +255,19 @@ export function onDelta(
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
   if (retryingKeys.has(key)) clearRetry(key, deps);
-  const text = filterInternalFrameDelta(event.runId, event.data as string);
-  if (!text) return;
+  for (const chunk of filterAssistantChunks(event.runId, event.data as string, assistantMetadata(event))) {
+    appendAssistantDelta(event, key, deps, chunk.text, chunk.assistant);
+  }
+}
+
+function appendAssistantDelta(
+  event: ChatEngineEvent,
+  key: string,
+  deps: EngineEventDeps,
+  text: string,
+  assistant?: AssistantItem,
+) {
+  if (!text && !assistant?.memoryCitation) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
   bufferStreamPart(
     key,
@@ -254,6 +275,7 @@ export function onDelta(
     text,
     display.model,
     display.effort,
+    assistant,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -266,6 +288,7 @@ export function onThinking(
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
+  flushCapturedText(event.runId, key, display.model, display.effort);
   bufferStreamPart(
     key,
     "thinking",
@@ -283,25 +306,38 @@ export function onMessage(
 ) {
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
+  const fields = codexMessageFields(event);
   const data = event.data as {
     role: string;
     text: string;
   };
   if (data.role !== "assistant") return;
-  // Snapshots are a stream boundary: feed them through the same run-scoped
-  // capture parser as deltas, then flush any unmatched/incomplete text so it
-  // remains visible instead of leaking into a later event.
-  const text =
-    filterInternalFrameDelta(event.runId, data.text) +
-    flushInternalFrameDelta(event.runId);
-  // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
-  // messages; any live row above is finished growing even when the snapshot
-  // contained only an accepted internal frame.
+  // A capture can span complete snapshots. Release unaccepted bytes to
+  // their original items, including adjacent snapshots without item IDs.
+  const citation = fields?.memoryCitation;
+  const assistant: AssistantItem = {
+    itemKey: fields?.assistantItemKey, phase: fields?.assistantPhase, snapshot: true, memoryCitation: citation,
+  };
+  const chunks = filterAssistantChunks(event.runId, data.text, assistant);
+  const buffered = captureBuffers.get(event.runId)?.sources.at(-1)?.assistant === assistant;
+  if (buffered && !chunks.length) return;
+  let snapshotStart = chunks.length;
+  while (snapshotStart && chunks[snapshotStart - 1].assistant === assistant) snapshotStart--;
+  if (snapshotStart) {
+    const display = streamDisplayContext(event.runId, key, event.engine, deps);
+    for (const chunk of chunks.slice(0, snapshotStart)) {
+      bufferStreamPart(key, "delta", chunk.text, display.model, display.effort, chunk.assistant);
+    }
+  }
+  const text = chunks.slice(snapshotStart).map(chunk => chunk.text).join("");
+  const hasBody = event.engine !== "codex" || displayMessageText({ role: "assistant", text }, "codex").trim().length > 0;
+  // Keep the visible prefix open only while its own candidate is pending.
+  if (buffered && (text || citation)) assistant.displayed = true;
   const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     const settled = settleLiveRows(applyPendingStream(prev, pending));
-    if (!text) {
+    if (!text && !citation) {
       return {
         bySession: {
           ...s.bySession,
@@ -322,12 +358,14 @@ export function onMessage(
             ...settled,
             {
               role: "assistant",
+              ...fields,
               ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
               text,
               ts: new Date().toISOString(),
               model: stampedModel(deps, event.engine, key),
               effort: stampedEffort(deps, event.engine, key),
-              durationMs,
+              ...(hasBody ? { durationMs } : {}),
+              ...(buffered ? { live: true } : {}),
               seq,
             },
           ],
@@ -394,4 +432,51 @@ export function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEv
   } else if (deps.get().bySession[key]?.compaction?.automatic) {
     patchSession(deps.set, key, { compaction: null });
   }
+}
+
+export function onAssistantMetadata(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  if (event.engine !== "codex") return;
+  const data = event.data as { itemId?: unknown; phase?: unknown; memoryCitation?: CodexMemoryCitation } | null;
+  if (typeof data?.itemId !== "string" || !data.itemId) return;
+  const itemKey = JSON.stringify([event.runId, data.itemId]);
+  const phase = typeof data.phase === "string" ? data.phase : undefined;
+  const citation = data.memoryCitation;
+  if (!phase && !citation) return;
+  let buffered = false;
+  for (const source of captureBuffers.get(event.runId)?.sources ?? []) {
+    if (source.assistant?.itemKey !== itemKey) continue;
+    buffered = true;
+    if (phase) source.assistant.phase = phase;
+    if (citation) source.assistant.memoryCitation = citation;
+  }
+  const pending = drainPending(key);
+  deps.set((s) => {
+    const prev = s.bySession[key] ?? EMPTY_SESSION;
+    const messages = separateReply(applyPendingStream(prev, pending), itemKey, phase, citation);
+    let updated = messages;
+    let lastFragment = true;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      if (message.role !== "assistant" || message.assistantItemKey !== itemKey) continue;
+      const attachCitation = lastFragment && citation;
+      lastFragment = false;
+      if ((!phase || message.assistantPhase === phase) && !attachCitation) continue;
+      if (updated === messages) updated = messages.slice();
+      updated[index] = patchReply(message, {
+        ...(phase ? { assistantPhase: phase } : {}),
+        ...(attachCitation ? { memoryCitation: citation } : {}),
+      });
+    }
+    // A fully captured item can still own a source even with no visible body.
+    if (lastFragment && citation && !buffered) {
+      updated = [...updated, {
+        seq: (updated.at(-1)?.seq ?? 0) + 1, role: "assistant", text: "",
+        ts: new Date().toISOString(), live: true, assistantItemKey: itemKey,
+        ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
+        ...(phase ? { assistantPhase: phase } : {}), memoryCitation: citation,
+      }];
+    }
+    if (updated === prev.messages) return s;
+    return { bySession: { ...s.bySession, [key]: { ...prev, messages: updated } } };
+  });
 }

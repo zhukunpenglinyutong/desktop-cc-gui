@@ -214,6 +214,7 @@ fn export_filters_before_transport_and_counts_unicode_tool_truncation() {
     let tool = crate::history::Message {
         seq: 1,
         compact_command_seq: None,
+        assistant_phase: None,
         role: "tool".into(),
         text: "read".into(),
         ts: None,
@@ -296,6 +297,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
     let tool = crate::history::Message {
         seq: 1,
         compact_command_seq: None,
+        assistant_phase: None,
         role: "tool".into(),
         text: "inspect".into(),
         ts: None,
@@ -366,6 +368,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
     let near_tool = crate::history::Message {
         seq: 2,
         compact_command_seq: None,
+        assistant_phase: None,
         role: "tool".into(),
         text: "nums".into(),
         ts: None,

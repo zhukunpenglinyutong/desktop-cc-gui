@@ -247,7 +247,7 @@ async fn completed_agent_message_parks_async_question_even_after_text_streamed()
     let (core, registry, emitter) = test_core();
     let mut state = TurnState::new(Some("thread_1".to_string()));
     let mut view = TurnView {
-        streamed_message: Some("call_123".to_string()),
+        streamed_messages: HashSet::from(["call_123".to_owned()]),
         turn_id: Some("turn_1".to_string()),
         ..TurnView::default()
     };

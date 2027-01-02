@@ -5,6 +5,7 @@ import {
   type TextSearchOptions,
 } from "@/lib/dom-text-search";
 import type { ProcessItem, TimelineRow } from "./timeline-rows";
+import { displayMessageText } from "../codex-memory-citation";
 
 /**
  * 对话内搜索（⌘F / Ctrl+F）：数据层负责匹配计数与行定位，DOM 层用 CSS
@@ -15,8 +16,8 @@ import type { ProcessItem, TimelineRow } from "./timeline-rows";
 /** 一行时间线的可搜索文本：气泡行取消息正文；进程行把折叠的思考/工具
  *  步骤合成一段，命中后由搜索导航展开该行。 */
 export function rowSearchText(row: TimelineRow): string {
-  if (row.kind === "msg") return row.message.text;
-  if (row.kind === "curtain") return "";
+  if (row.kind === "msg") return row.displayText ?? row.message.text;
+  if (row.kind === "curtain") return row.summary ? displayMessageText(row.summary, "codex") : "";
   return row.items.map((item) => item.text).join("\n");
 }
 
@@ -32,6 +33,7 @@ export interface TimelineMatch {
 interface ProcessMatchRange {
   first: number;
   last: number;
+  occurrence?: number;
   start: number;
   end: number;
 }
@@ -85,14 +87,26 @@ export function clearSearchHighlights(): void {
   CSS.highlights.delete(HIGHLIGHT_CURRENT);
 }
 
-/** A thought and a tool label each render a single plain text node. Only
- * visit the mounted page and never include controls between two items. */
-function processRanges(root: HTMLElement, rowIndex: number, match: ProcessMatchRange) {
+/** Offsets work for plain tool labels and thoughts. Markdown can change
+ * offsets, so locate the selected occurrence within its rendered body. */
+function processRanges(
+  root: HTMLElement, rowIndex: number, match: ProcessMatchRange, query: string, options?: TextSearchOptions,
+) {
   const ranges: Range[] = [];
   const nodes = root.querySelectorAll<HTMLElement>(`[data-index="${rowIndex}"] [data-process-text]`);
   for (const element of nodes) {
     const index = Number(element.dataset.processText);
     if (index < match.first || index > match.last) continue;
+    if (element.hasAttribute("data-process-markdown") && match.first === match.last) {
+      const found = findTextMatches(element, query, options)[match.occurrence ?? 0];
+      if (found) {
+        const range = new Range();
+        range.setStart(found.node, found.start);
+        range.setEnd(found.node, found.end);
+        ranges.push(range);
+      }
+      continue;
+    }
     const node = element.firstChild;
     if (!(node instanceof Text)) continue;
     const start = index === match.first ? match.start : 0;
@@ -134,11 +148,12 @@ export function paintSearchHighlights(
   const all: Range[] = [];
   const currentRowRanges: Range[] = [];
   const parts = processMatch && currentRowIndex !== null
-    ? processRanges(root, currentRowIndex, processMatch)
+    ? processRanges(root, currentRowIndex, processMatch, query, options)
     : undefined;
   for (const match of findTextMatches(root, query, options)) {
     const parent = match.node.parentElement;
-    if (parent?.closest("[data-process-row]") && !parent.hasAttribute("data-process-text")) continue;
+    if (parent?.closest("[data-memory-citation]")) continue;
+    if (parent?.closest("[data-process-row]") && !parent.closest("[data-process-text]")) continue;
     const rowIndex = Number(parent?.closest("[data-index]")?.getAttribute("data-index"));
     if (rowIndex === currentRowIndex && parts?.some((part) =>
       part.startContainer === match.node && part.startOffset === match.start && part.endOffset === match.end

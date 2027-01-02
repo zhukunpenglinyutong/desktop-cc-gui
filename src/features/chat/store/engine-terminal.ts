@@ -3,12 +3,11 @@ import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/
 import { computerUseRuns, ownsComputerUse, setComputerUseShortcut } from "./computer-use";
 import { codexProviderError, errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
-import { turnAwaitsUser, turnReplyText } from "./turn-notice";
+import { turnAwaitsUser, turnReplyText, turnStatsIndex } from "./turn-notice";
 import { turnStartIndex } from "../internal-rows";
 import {
   EMPTY_SESSION,
   applyPendingStream,
-  bufferStreamPart,
   cancelPendingQuestions,
   drainPending,
   stoppingRuns,
@@ -34,7 +33,7 @@ import {
   runLifecycles,
   scheduleIncompleteHistoryReload,
   dispatchNormalized,
-  flushInternalFrameDelta,
+  flushCapturedText,
   finishRunLifecycle,
 } from "./engine-lifecycle";
 import { stampedModel, stampedEffort, dropStreamDisplayContext, clearRetry } from "./engine-display";
@@ -111,8 +110,7 @@ export function settleOrphanedRuns(
   const runningKeys = new Set(runRouting.values());
   for (const [runId, key] of orphaned) {
     dropRunUsage(runId);
-    const buffered = flushInternalFrameDelta(runId);
-    if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
+    if (!runningKeys.has(key) && !hasUnackedSend(key)) flushCapturedText(runId, key, null);
     finishRunLifecycle(runId, "failed");
   }
   set((s) => {
@@ -211,16 +209,7 @@ function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
 }
 
 function flushLastFrame(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
-  const buffered = flushInternalFrameDelta(event.runId);
-  if (buffered) {
-    bufferStreamPart(
-      key,
-      "delta",
-      buffered,
-      stampedModel(deps, event.engine, key),
-      stampedEffort(deps, event.engine, key),
-    );
-  }
+  flushCapturedText(event.runId, key, stampedModel(deps, event.engine, key), stampedEffort(deps, event.engine, key));
 }
 
 export function uncertainOpenCodeResult(event: ChatEngineEvent): boolean {
@@ -262,7 +251,7 @@ export function onError(
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
     if (durationMs != null && cur.streaming) {
-      messages = stampReply(messages, turnStartIndex(messages, cur.observedTurn), { durationMs });
+      messages = stampReply(messages, turnStartIndex(messages, cur.observedTurn), event.engine, { durationMs });
     }
     // A late history page can renumber the row. The local run still owns
     // its input, but only remove a bubble if its identity is unambiguous.
@@ -381,14 +370,12 @@ export function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDep
 
 /** A tool-only or failed turn has no reply to stamp. Never search past its
  * start, even when the prompt is missing on an observing client. */
-function stampReply(messages: Message[], start: number, fields: Partial<Message>): Message[] {
-  for (let i = messages.length - 1; i >= start; i--) {
-    if (messages[i].role !== "assistant") continue;
-    const next = messages.slice();
-    next[i] = { ...messages[i], ...fields };
-    return next;
-  }
-  return messages;
+function stampReply(messages: Message[], start: number, engine: string, fields: Partial<Message>): Message[] {
+  const index = turnStatsIndex(messages, start, engine);
+  if (index < 0) return messages;
+  const next = messages.slice();
+  next[index] = { ...messages[index], ...fields };
+  return next;
 }
 
 type Session = ChatStore["bySession"][string];
@@ -445,7 +432,7 @@ function settleReply(
     // after the tail indicator (and its badge) unmounts.
     const settledCheck = cur.responseCheck ?? null;
     const start = cur.streaming ? turnStartIndex(settled, cur.observedTurn) : settled.length;
-    const messages = stampReply(settled, start, {
+    const messages = stampReply(settled, start, event.engine, {
       ...(finalUsage ? { usage: finalUsage } : {}),
       ...(durationMs != null ? { durationMs } : {}),
       ...(effort ? { effort } : {}),
@@ -512,7 +499,7 @@ export function onDone(
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
-    void notices.notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
+    void notices.notifyTurnComplete(key, turnReplyText(finalMessages, start, event.engine), turnAwaitsUser(finalMessages, start));
     if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP

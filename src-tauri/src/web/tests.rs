@@ -710,6 +710,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
         crate::history::Message {
             seq: 1,
             compact_command_seq: None,
+            assistant_phase: None,
             role: "user".into(),
             text: "请分析以下日志 中文🙂".into(),
             ts: Some("1700000000000".into()),
@@ -727,6 +728,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
         crate::history::Message {
             seq: 2,
             compact_command_seq: None,
+            assistant_phase: None,
             role: "thinking".into(),
             text: "secret reasoning".into(),
             ts: None,
@@ -744,6 +746,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
         crate::history::Message {
             seq: 3,
             compact_command_seq: None,
+            assistant_phase: None,
             role: "tool".into(),
             text: "read".into(),
             ts: None,
@@ -761,6 +764,7 @@ fn chunked_export_frames_roundtrip_filtered_messages_end_to_end() {
         crate::history::Message {
             seq: 4,
             compact_command_seq: None,
+            assistant_phase: None,
             role: "assistant".into(),
             text: "最终结论：".to_string() + &"数据块".repeat(95_000),
             ts: None,

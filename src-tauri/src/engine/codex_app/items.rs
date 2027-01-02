@@ -1,11 +1,10 @@
 //! Translate the app-server's item lifecycle into stable timeline rows.
 use super::plan::{plan_id_for, plan_title};
 use super::questions::{async_question_cards, park_async_question};
-use super::{non_blank, TurnView};
+use super::{non_blank, CodexAssistantMetadata, TurnView};
 use crate::engine::plan_review::{self, PlanReview, PlanReviewKind};
 use crate::engine::{
-    assistant_message, tool_call_message_with_id, tool_result_patch_with_id, EngineEvent, TurnCore,
-    TurnState,
+    tool_call_message_with_id, tool_result_patch_with_id, EngineEvent, TurnCore, TurnState,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +28,11 @@ pub(super) fn handle_item(
     let item_id = item.get("id").and_then(Value::as_str);
 
     match kind {
+        "agentMessage" if !completed => {
+            if let (Some(id), Some(phase)) = (item_id, item.get("phase").and_then(Value::as_str)) {
+                view.message_phases.insert(id.to_owned(), phase.to_owned());
+            }
+        }
         "agentMessage" if completed => {
             completed_message(core, state, view, item, item_id, thread_id);
         }
@@ -82,16 +86,45 @@ pub(super) fn handle_item(
 fn completed_message(
     core: &TurnCore,
     state: &mut TurnState,
-    view: &TurnView,
+    view: &mut TurnView,
     item: &Value,
     item_id: Option<&str>,
     thread_id: Option<&str>,
 ) {
-    if view.streamed_message.as_deref() != item_id {
-        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-        if !text.trim().is_empty() {
-            core.dispatch_event(state, assistant_message(text.to_string()));
+    let mut metadata = CodexAssistantMetadata::from_item(item);
+    let previous = item_id.and_then(|id| view.completed_messages.get(id));
+    metadata.phase = metadata
+        .phase
+        .or_else(|| item_id.and_then(|id| view.message_phases.get(id).cloned()));
+    metadata.memory_citation = metadata
+        .memory_citation
+        .or_else(|| previous.and_then(|previous| previous.memory_citation.clone()));
+    let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+    let streamed = item_id.is_some_and(|id| view.streamed_messages.contains(id));
+    if !streamed && previous.is_none() {
+        if !text.trim().is_empty() || metadata.memory_citation.is_some() {
+            core.dispatch_event(
+                state,
+                EngineEvent::CodexMessage {
+                    text: text.to_owned(),
+                    item_id: item_id.map(str::to_owned),
+                    metadata: metadata.clone(),
+                },
+            );
         }
+    } else if let Some(id) = item_id {
+        if previous != Some(&metadata) && metadata != CodexAssistantMetadata::default() {
+            core.dispatch_event(
+                state,
+                EngineEvent::CodexItemMetadata {
+                    item_id: id.to_owned(),
+                    metadata: metadata.clone(),
+                },
+            );
+        }
+    }
+    if let Some(id) = item_id {
+        view.completed_messages.insert(id.to_owned(), metadata);
     }
     let cards = async_question_cards(item);
     if !cards.is_empty() {

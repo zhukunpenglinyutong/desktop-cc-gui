@@ -152,13 +152,25 @@ fn handle_notification(
     observe_approvals(core, state, view, method, params);
     match method {
         "item/agentMessage/delta" => {
-            project_delta(
-                core,
-                state,
-                params,
-                &mut view.streamed_message,
-                EngineEvent::Delta,
-            );
+            if let Some(delta) = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                    view.streamed_messages.insert(item_id.to_string());
+                    core.dispatch_event(
+                        state,
+                        EngineEvent::CodexDelta {
+                            text: delta.to_string(),
+                            item_id: item_id.to_string(),
+                            phase: view.message_phases.get(item_id).cloned(),
+                        },
+                    );
+                } else {
+                    core.dispatch_event(state, EngineEvent::Delta(delta.to_string()));
+                }
+            }
         }
         "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
             project_delta(

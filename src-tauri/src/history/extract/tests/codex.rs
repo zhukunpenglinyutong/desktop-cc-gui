@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn codex_assistant_phase_survives_history_serialization() {
+    let items = [
+        serde_json::json!({ "role": "user", "phase": "commentary", "text": "Request" }),
+        serde_json::json!({ "role": "assistant", "phase": "commentary", "text": "Checking" }),
+        serde_json::json!({ "role": "assistant", "phase": "final_answer", "text": "Answer" }),
+        serde_json::json!({ "role": "assistant", "text": "Legacy answer" }),
+    ];
+    let rows = items
+        .into_iter()
+        .flat_map(|item| {
+            let line = serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": item["role"],
+                    "phase": item.get("phase"),
+                    "content": [{ "type": "output_text", "text": item["text"] }]
+                }
+            });
+            extract_codex_line(&line, ImageMode::Collect)
+        })
+        .collect();
+    let session = fold_rows(rows);
+    let serialized = serde_json::to_value(&session.messages).unwrap();
+
+    assert_eq!(serialized.as_array().unwrap().len(), 4);
+    assert!(serialized[0].get("assistantPhase").is_none());
+    assert_eq!(serialized[1]["assistantPhase"], "commentary");
+    assert_eq!(serialized[2]["assistantPhase"], "final_answer");
+    assert!(serialized[3].get("assistantPhase").is_none());
+    assert_eq!(serialized[3]["text"], "Legacy answer");
+}
+
+#[test]
 fn codex_reasoning_item_becomes_thinking_row() {
     let line: Value = serde_json::json!({
         "type": "response_item",

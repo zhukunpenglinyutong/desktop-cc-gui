@@ -91,19 +91,8 @@ pub(super) fn collect_session(
     try_collect_session(reader, extract, accepted_internal_frames).unwrap()
 }
 
-fn merge_usage(last: &mut Message, mut usage: Option<Value>) {
-    let previous_window = last
-        .usage
-        .as_ref()
-        .and_then(|prev| prev.get("model_context_window"));
-    if let (Some(window), Some(next)) = (
-        previous_window,
-        usage.as_mut().and_then(Value::as_object_mut),
-    ) {
-        next.entry("model_context_window")
-            .or_insert_with(|| window.clone());
-    }
-    last.usage = usage;
+fn merge_usage(last: &mut Message, usage: Option<Value>) {
+    super::replace_usage(&mut last.usage, usage);
 }
 
 // Tool result marker: fold onto its named call when the transcript
@@ -184,7 +173,10 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             .duration_ms
             .or_else(|| inferred_duration(&row, last_user_ts));
         seq += 1;
-        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
+        if matches!(
+            row.role.as_str(),
+            "assistant" | "context_summary" | COMPACT_SUMMARY_ROLE
+        ) {
             usage_target = Some((row.request_scope, messages.len()));
         }
         // Keep both records for forks and pagination. Only the immediately
@@ -210,6 +202,7 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             role: row.role,
             text: row.text,
             ts: row.ts,
+            assistant_phase: row.assistant_phase,
             path: row.path,
             tool_call_id: call_id,
             args: row.args,

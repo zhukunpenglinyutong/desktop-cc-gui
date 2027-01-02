@@ -2,21 +2,20 @@ import { parseTextReferenceLocation } from "@/features/files/text-reference";
 import { joinPath, useFilesStore } from "@/features/files/store";
 import { Fragment, lazy, memo, Suspense, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import Copy from "lucide-react/dist/esm/icons/copy";
-import Check from "lucide-react/dist/esm/icons/check";
 import GitFork from "lucide-react/dist/esm/icons/git-fork";
 import type { Message } from "@/lib/ipc";
 import { useChatStore } from "../store";
 import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
-import { useCopied } from "@/hooks/use-copied";
+import { ICON_BTN, ICON_BTN_FROZEN, MessageCopyButton } from "./MessageCopyButton";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
 import { MessageImages } from "./MessageImages";
 import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
+import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
 import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
@@ -28,6 +27,8 @@ import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { useTimelineVisible } from "./timeline-visibility";
 import type { ForkAnchorTarget } from "./timeline-fork-anchors";
+
+import { MemoryCitationDisclosure } from "./MemoryCitationDisclosure";
 
 const LazyMarkdown = lazy(() => import("./Markdown"));
 
@@ -82,7 +83,7 @@ export function formatUsage(usage: unknown): string | null {
 
 /** Passive per-message facts under a settled reply: time · duration · token usage · model · effort.
  *  Revealed on hover by default, or kept always visible when `alwaysVisible` is on. */
-function MessageMeta({ message, alwaysVisible = false }: { message: Message; alwaysVisible?: boolean }) {
+function MessageMeta({ message, citationStats, alwaysVisible = false }: { message: Message; citationStats?: Message; alwaysVisible?: boolean }) {
   const { t } = useTranslation();
   const effortText = useMemo(() => {
     if (!message.effort) return null;
@@ -92,10 +93,11 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
     return t("chat.metaEffort", { effort: effortVal });
   }, [message.effort, t]);
 
+  const durationMs = citationStats?.durationMs ?? message.durationMs;
   const durationFormatted = useMemo(() => {
-    const d = formatDuration(message.durationMs);
+    const d = formatDuration(durationMs);
     return d ? t("chat.metaDuration", { duration: d }) : null;
-  }, [message.durationMs, t]);
+  }, [durationMs, t]);
 
   const modelFormatted = useMemo(() => {
     return message.model
@@ -106,7 +108,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   const parts = [
     formatMessageTime(message.ts),
     durationFormatted,
-    formatUsage(message.usage),
+    formatUsage(citationStats?.usage ?? message.usage),
     modelFormatted,
     effortText,
   ].filter((p): p is string => Boolean(p));
@@ -130,56 +132,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   );
 }
 
-/** 消息操作按钮的共用外观。复制常驻；分叉只在该轮最后一个分段、悬停或获焦时
- *  显形（design §4.3.1）。元信息默认走 hover，可在设置中切为常驻。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
- *  控件的焦点环只走 focus-visible）——分叉靠 hover 显形，`focus-visible` 让它
- *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
- *  `aria-disabled` 的视觉与 `disabled` 同款：解释性禁用走前者（原生 disabled
- *  收不到 hover / focus，挂在它上面的原因读不到）。 */
-const ICON_BTN =
-  "message-action-btn flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:outline-none aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-transparent aria-disabled:hover:text-foreground-icon-secondary";
-
-/** 两种禁用分开表达（ui-ux-spec §3「两种禁用分开」）：等待态说"正在做"，
- *  光标是 `wait`；其余（流式期间"还轮不到你"）用 `not-allowed` + 更低的强调。
- *  分两个常量而不是叠加 class，是因为同族的 cursor 工具类会互相覆盖。 */
 const ICON_BTN_BUSY = "disabled:cursor-wait disabled:opacity-70";
-const ICON_BTN_FROZEN =
-  "disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary";
-
-/** 复制按钮（两侧共用）。
- *
- *  `disabled` 只用于**流式期间**：回复还在增长时点复制只能拿到半句话，而复制成功
- *  会立刻把按钮切成「已复制」——用户以为复制到了完整内容（ui-ux-spec §3「流式期间
- *  保留占位 + 禁用」）。这类原因自明，用原生 `disabled` 即可，不加 tooltip。 */
-function CopyButton({
-  text,
-  className = "",
-  disabled = false,
-}: {
-  text: string;
-  className?: string;
-  disabled?: boolean;
-}) {
-  const { t } = useTranslation();
-  const { copied, copy } = useCopied();
-  return (
-    <button
-      type="button"
-      // ui-ux-spec §4.2：复制没有别的成功信号，可访问名一起改成「已复制」。
-      aria-label={copied ? t("chat.copied") : t("chat.copy")}
-      title={copied ? t("chat.copied") : t("chat.copy")}
-      disabled={disabled}
-      onClick={() => copy(text)}
-      className={`${ICON_BTN} ${ICON_BTN_FROZEN} message-copy-btn ${className}`}
-    >
-      {copied ? (
-        <Check className="size-3.5 text-lime-500" aria-hidden />
-      ) : (
-        <Copy className="size-3.5" aria-hidden />
-      )}
-    </button>
-  );
-}
 
 /** 创建分支按钮（**只出现在助手回复下方**；用户气泡没有入口，见 `UserCopyActions`）。可见性由调用方给（「这条消息能否当分叉锚点」），
  *  不可用时**保留占位**：流式期间禁用而非隐藏，看得见但明确不可用比凭空消失
@@ -254,7 +207,7 @@ function MessageActions({
 }) {
   return (
     <div className="flex items-center gap-0.5">
-      <CopyButton text={text} disabled={live} />
+      <MessageCopyButton text={text} disabled={live} />
       {showFork && (
         <ForkButton
           unavailable={forkUnavailable}
@@ -282,7 +235,7 @@ function UserCopyActions({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
     <div className="mt-0.5 flex items-center gap-0.5">
-      <CopyButton
+      <MessageCopyButton
         text={text}
         className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
       />
@@ -382,6 +335,9 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
 
 type MessageRowProps = {
   message: Message;
+  displayText?: string;
+  citation?: MemoryCitation;
+  citationStats?: Message;
   workspacePath: string;
   turnFinal: boolean;
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
@@ -399,7 +355,6 @@ type MessageRowProps = {
   /** 这个来源会话有一次分叉在飞（防重入）；同样由时间线取一次。 */
   forkPending?: boolean;
 };
-
 function useForkRequest() {
   const scoped = useScopedSession();
   const forkSession = useChatStore((s) => s.forkSession);
@@ -420,6 +375,9 @@ function useForkRequest() {
 
 export const MessageRow = memo(function MessageRow({
   message,
+  displayText,
+  citation,
+  citationStats,
   workspacePath,
   turnFinal,
   forkAnchor,
@@ -432,6 +390,8 @@ export const MessageRow = memo(function MessageRow({
   // Hooks must run before any early return below, or the hook count changes
   // between a card row and a chat row.
   const { engine, requestFork } = useForkRequest();
+  const visibleText = displayText ?? displayMessageText(message, engine, turnLive && message.live === true);
+  const visibleCitation = citation ?? memoryCitationOf(message, engine, turnLive && message.live === true);
   if (message.role === "grant") {
     // Permission-denial card: actionable directory grant, not a chat bubble.
     return <GrantCard message={message} />;
@@ -478,20 +438,24 @@ export const MessageRow = memo(function MessageRow({
   if (message.role === "user") {
     return <UserMessageRow message={message} workspacePath={workspacePath} />;
   }
+  if (message.role === "assistant" && !visibleText.trim() && visibleCitation) {
+    return <MemoryCitationDisclosure citation={visibleCitation} />;
+  }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
-      {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
+      <Markdown text={visibleText} workspacePath={workspacePath} streaming={message.live} />
+      {visibleCitation && <MemoryCitationDisclosure citation={visibleCitation} />}
+      {/* 复制常驻、分叉悬停显形（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
-          text={message.text}
+          text={visibleText}
           live={messageLive}
           showFork={showFork}
           forkUnavailable={forkUnavailable}
           onFork={onFork}
         />
-        {turnFinal && !messageLive && <MessageMeta message={message} alwaysVisible={alwaysShowMeta} />}
+        {turnFinal && !messageLive && <MessageMeta message={message} citationStats={citationStats} alwaysVisible={alwaysShowMeta} />}
       </div>
     </div>
   );

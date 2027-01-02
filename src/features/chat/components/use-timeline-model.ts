@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState, type RefObject } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import type { ProcessExpansionChoices } from "./ProcessDisclosure";
 import type { SessionState } from "../store";
 import { useChatStore } from "../store";
 import { turnStartIndex } from "../internal-rows";
@@ -39,9 +40,11 @@ export function useTimelineOptions() {
 }
 
 export function useTimelineModel(session: SessionState, streaming: boolean) {
+  const scoped = useScopedSession();
   const buildTimeline = useMemo(createTimelineRowsBuilder, []);
   const { layout, rows: currentRows } = useMemo(
-    () => buildTimeline(session.messages), [buildTimeline, session.messages],
+    () => buildTimeline(session.messages, { engine: scoped?.engine, streaming }),
+    [buildTimeline, session.messages, scoped?.engine, streaming],
   );
   // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
   // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
@@ -57,6 +60,7 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   // and load-earlier both flip `session.loading`, and an empty new chat
   // must still animate the first live tools.
   const [seenTools] = useState(() => new Set<string>(collectToolKeys(rows)));
+  const [processChoices] = useState<ProcessExpansionChoices>(() => ({ groups: new Map(), tools: new Set() }));
   const [primed, setPrimed] = useState(() => rows.length > 0);
   if (!primed && rows.length > 0) {
     for (const key of collectToolKeys(rows)) seenTools.add(key);
@@ -79,13 +83,13 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
     // Structure-only: roles and seqs never change on a text-only flush, so
     // taking the layout snapshot keeps the streaming path O(1) (row and layout
     // lengths always match — `updateTail` only replaces tail elements).
-    const answeredSeqs = answeredRunSeqs(layout.messages);
+    const answeredSeqs = answeredRunSeqs(layout.messages, scoped?.engine);
     // firstSeq keeps the panel stable. Its last step owns the fold decision
     // when a hidden resume request separates tools in the same panel.
     return layout.rows.map(
       (row) => row.kind === "process" && answeredSeqs.has(row.lastSeq),
     );
-  }, [layout]);
+  }, [layout, scoped?.engine]);
   // Live stream rows are ordinary rows that grow in place; the only extra
   // tail item is the turn-status indicator below them.
   // The tail indicator stays mounted AND visible for the whole turn — a
@@ -111,8 +115,9 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
   return {
-    items, rows, currentRows, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
+    items, rows, currentRows, processChoices, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
     turnLive, turnStartSeq, compactCommandSeq, count,
+    codex: scoped?.engine === "codex",
   };
 }
 
@@ -130,6 +135,9 @@ export function useTimelineVirtualizer(
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 160,
     overscan: 4,
+    // Measuring a row above the viewport can notify React while it attaches
+    // the row ref. Let that commit finish before rendering the new sizes.
+    useFlushSync: false,
     // Keep the visible row by key when an earlier history page arrives.
     anchorTo: "end",
     // End anchoring also pins row resizes within this distance. A negative
