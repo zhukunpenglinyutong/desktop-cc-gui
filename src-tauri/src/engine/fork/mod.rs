@@ -385,6 +385,26 @@ pub(crate) fn fork_session_blocking(
     // 白名单**最先**查：能力表不认的引擎，连"会话是否存在"都不该答（否则用户拿到
     // `session not found`，而会话明明就在侧栏里），更不该先去做体积检查。
     ensure_fork_supported(engine)?;
+    // Pi 走单次有上限内存快照：在同一份快照上完成源头 id/cwd 核对、回答定位、
+    // 树完整性与工具配对校验、活跃链/书签/标题构建并一次性落盘，避免定位与复制
+    // 之间源文件被追加、截短或替换。
+    if engine == "pi" {
+        let prepared = prepare_pi_fork(db, session_id, at)?;
+        let branch_title = next_fork_title(db, engine, &prepared.plan.source_title)?;
+        let (mut plan, written) = prepared.write_with_title(&branch_title)?;
+        let _written_guard = WrittenGuard::new(engine, &written);
+        register_fork_or_rollback(
+            db,
+            engine,
+            &plan.source_session_id,
+            &plan.target_session_id,
+            &written,
+            &branch_title,
+            None,
+            &mut plan.degraded,
+        )?;
+        return Ok(plan);
+    }
     // 体积护栏必须**先于任何解析**：`resolve_fork_plan` 会为了定位分叉点把源
     // 转录本整份解析一遍，`materialize_trimmed_fork` 里再查就晚了——几百 MB 的
     // 文件已经被读进来解析过了。放在最前面，超限直接拒绝，一个字节都不读。
@@ -465,6 +485,11 @@ pub(crate) fn resolve_fork_plan(
                 .all(|b| b.is_ascii_hexdigit())
         {
             return Err("分叉点锚点不是合法的 SHA-256".into());
+        }
+        if let Some(hash) = anchor.assistant_text_sha256.as_deref() {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("所选回答摘要不是合法的 SHA-256".into());
+            }
         }
     }
     // 源会话必须真实登记过：它的 file_path 决定分叉落地的位置（Claude 写在源文件

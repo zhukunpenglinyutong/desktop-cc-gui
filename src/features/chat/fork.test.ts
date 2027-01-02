@@ -1,6 +1,36 @@
 import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { FORK_ENGINES, engineSupportsFork, forkUnavailableReason } from "./fork";
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+function extractRegisteredForkEngines(modSrc: string, dshSrc: string): string[] {
+  const tableMatch = modSrc.match(
+    /const FORK_SUPPORT:\s*&\[ForkSupport\]\s*=\s*&\[([\s\S]*?)\];/,
+  );
+  if (!tableMatch) {
+    throw new Error("FORK_SUPPORT table must exist in fork/mod.rs");
+  }
+  const registeredSymbols = tableMatch[1]
+    .split(",")
+    .map((entry) => entry.replace(/\/\/.*$/gm, "").trim())
+    .filter(Boolean)
+    .map((entry) => entry.split("::").pop()!);
+  const combined = `${modSrc}\n${dshSrc}`;
+  return registeredSymbols.map((symbol) => {
+    const defMatch = combined.match(
+      new RegExp(
+        `const\\s+${symbol}\\s*:[\\s\\S]*?=\\s*(?:super::fork::)?ForkSupport\\s*\\{[\\s\\S]*?engine:\\s*"([a-z]+)",`,
+      ),
+    );
+    if (!defMatch) {
+      throw new Error(`missing ForkSupport definition for ${symbol}`);
+    }
+    return defMatch[1];
+  });
+}
 
 /** 分叉入口的可用性判定：引擎白名单必须与后端 `fork_session` 的允许集合一致，
  *  原因按"用户最该先知道的那一件事"取。 */
@@ -17,23 +47,28 @@ describe("fork availability", () => {
   });
 
   it("keeps FORK_ENGINES in step with the backend capability table", () => {
-    // 权威在后端：能力表每行都有一个 `engine: "<id>",`。前端这份是**镜像**，漏一个
-    // 就会静默少一个引擎的入口——所以这里直接读后端源码比对。不这样做的话，这份
-    // 清单只能靠人记得改，而它恰恰是最容易漏的一处。
-    // 权威在后端 `engine/fork/mod.rs` 的能力表（`FORK_SUPPORT`），以及
-    // `fork_dsh.rs` 里的 `DSH_FORK`。**只读这两个文件**：`fork/` 下还有测试与
-    // 其它子模块，夹具里也写着 `engine: "..."`，整目录扫会把它们算成后端引擎。
-    const sources = [
-      "../../../src-tauri/src/engine/fork/mod.rs",
-      "../../../src-tauri/src/engine/fork_dsh.rs",
-    ]
-      .map((relative) => readFileSync(new URL(relative, import.meta.url), "utf8"))
-      .join("\n");
-    const declared = [...sources.matchAll(/^\s{4}engine:\s*"([a-z]+)",$/gm)].map(
-      (match) => match[1],
+    // 权威在后端 `FORK_SUPPORT` 数组里的**实际注册项**，而不是文件里随便出现过
+    // 的结构体字面量：如果有人从 `FORK_SUPPORT` 数组里删掉了 `PI_FORK` 却留着
+    // `const PI_FORK` 声明，旧的全局正则仍会通过，这里直接解析数组元素再反查
+    // 各自对应的 `const <NAME>: ... = ... { engine: "<id>", ... }` 定义。
+    const modSrc = readFileSync(
+      resolve(here, "../../../src-tauri/src/engine/fork/mod.rs"),
+      "utf8",
     );
-    expect(declared.length).toBeGreaterThanOrEqual(4);
-    expect([...new Set(declared)].sort()).toEqual([...FORK_ENGINES].sort());
+    const dshSrc = readFileSync(
+      resolve(here, "../../../src-tauri/src/engine/fork_dsh.rs"),
+      "utf8",
+    );
+    const registeredEngines = extractRegisteredForkEngines(modSrc, dshSrc);
+    expect(registeredEngines.length).toBeGreaterThanOrEqual(4);
+    expect([...new Set(registeredEngines)].sort()).toEqual([...FORK_ENGINES].sort());
+
+    // 反证：只从 `FORK_SUPPORT` 数组中删掉 `PI_FORK`（保留 `const PI_FORK` 声明），
+    // 解析结果必须不再包含 `"pi"`，避免同步测试漏报。
+    const withoutPiRegistration = modSrc.replace(/\bPI_FORK\s*,?/, "");
+    expect(extractRegisteredForkEngines(withoutPiRegistration, dshSrc)).not.toContain(
+      "pi",
+    );
   });
 
   it("reports remote ahead of everything else", () => {

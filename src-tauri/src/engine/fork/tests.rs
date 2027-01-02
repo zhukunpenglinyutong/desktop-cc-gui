@@ -106,6 +106,7 @@ fn user_message(seq: i64, text: &str) -> crate::history::Message {
         effort: None,
         duration_ms: None,
         images: Vec::new(),
+        ..Default::default()
     }
 }
 

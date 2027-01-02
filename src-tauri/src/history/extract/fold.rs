@@ -220,6 +220,9 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             effort: row.effort,
             duration_ms,
             images: row.images,
+            entry_id: row.entry_id,
+            context_omitted: row.context_omitted,
+            context_edited: row.context_edited,
         });
     }
     ParsedSession { messages }

@@ -91,8 +91,17 @@ describe("resolveForkAnchors", () => {
       const anchors = resolveForkAnchors(rows);
       for (let i = 0; i < rows.length; i++) {
         const user = rows.slice(0, i + 1).findLast(m => m.role === "user");
-        const tail = rows.slice(i + 1).filter(m => m.role === "user" && m.text === user?.text).length;
-        expect(anchors.get(rows[i])).toEqual(user && { text: user.text, seq: user.seq, tail });
+        const norm = user?.text.trim();
+        const total = user ? rows.filter(m => m.role === "user" && m.text.trim() === norm).length : 0;
+        const tail = rows.slice(i + 1).filter(m => m.role === "user" && m.text.trim() === norm).length;
+        expect(anchors.get(rows[i])).toEqual(
+          user && {
+            text: user.text,
+            seq: user.seq,
+            tail,
+            ...(total > 1 ? { sameTextCount: total } : {}),
+          },
+        );
       }
     }), { seed: 20261211, numRuns: 150 });
   });
@@ -141,7 +150,34 @@ describe("resolveForkAnchors 的 tail（从尾部数的同文本序号）", () =
     const rows = [msg(1, "user", "甲"), msg(2, "user", "乙"), msg(3, "user", "甲")];
     const anchors = resolveForkAnchors(rows);
     expect(anchors.get(rows[0])?.tail).toBe(1);
+    expect(anchors.get(rows[0])?.sameTextCount).toBe(2);
     expect(anchors.get(rows[1])?.tail).toBe(0);
+    expect(anchors.get(rows[1])?.sameTextCount).toBeUndefined();
     expect(anchors.get(rows[2])?.tail).toBe(0);
+    expect(anchors.get(rows[2])?.sameTextCount).toBe(2);
+  });
+
+  it("末尾空格和换行与原文按同一归一化文本计数并透传 userEntryId", () => {
+    const rows: Message[] = [
+      { ...msg(1, "user", "继续"), entryId: "u1" },
+      { ...msg(2, "assistant", "第一答"), entryId: "a1" },
+      { ...msg(3, "user", "继续 \n"), entryId: "u2" },
+      { ...msg(4, "assistant", "第二答"), entryId: "a2" },
+    ];
+    const anchors = resolveForkAnchors(rows);
+    expect(anchors.get(rows[1])).toEqual({
+      text: "继续",
+      seq: 1,
+      tail: 1,
+      sameTextCount: 2,
+      userEntryId: "u1",
+    });
+    expect(anchors.get(rows[3])).toEqual({
+      text: "继续 \n",
+      seq: 3,
+      tail: 0,
+      sameTextCount: 2,
+      userEntryId: "u2",
+    });
   });
 });

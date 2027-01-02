@@ -3,7 +3,7 @@ import { withGrantRetry } from "../grant";
 import { invokePersisted } from "./persistence";
 import type {
   Message, SessionMeta, SessionPage, SessionFileDocument, EngineInfo, ComputerUsePermissionStatus,
-  EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, CodexForkChannel,
+  EngineCatalog, RunActivitySnapshot, SendResult, ForkAnchor, ForkPlan, CodexForkChannel,
 } from "./conversation";
 import type {
   ClipboardFileSnapshot, MessageSearchPage,
@@ -235,8 +235,8 @@ export const conversationCommands = {
       expectedFilePath,
       ...(isWeb && { ...options, chunked: true, windowed: true }),
     }, signal),
-  deleteSession: (engine: string, sessionId: string) =>
-    invoke<void>("delete_session", { engine, sessionId }),
+  deleteSession: (engine: string, sessionId: string, expected?: { workspacePath: string; filePath: string }) =>
+    invoke<void>("delete_session", { engine, sessionId, expected }),
   /** Remote (plugin-fed, e.g. WSL distro) session delete: no local db row
    *  exists, so the host rm's the validated remotePath over the same remote
    *  channel loadRemoteSessionPage reads through. The native id travels with
@@ -261,7 +261,7 @@ export const conversationCommands = {
   forkSession: (
     engine: string,
     sessionId: string,
-    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    anchor?: ForkAnchor | null,
     codexChannel?: CodexForkChannel,
   ) =>
     invoke<ForkPlan>("fork_session", {

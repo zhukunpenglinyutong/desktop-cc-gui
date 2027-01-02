@@ -78,6 +78,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("先看一眼仓库结构"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        ..Default::default()
     };
     let cut0 = fork_keep_count(&path, &anchor0, &parsed.messages, &frames).unwrap();
     assert_eq!(cut0, 5, "0 号轮的结束位置 = 1 号轮（skill 信封）所在行");
@@ -96,6 +97,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("/aimax:code-review 审查1772"),
         seq_hint: Some(3),
         tail_occurrence: None,
+        ..Default::default()
     };
     let cut1 = fork_keep_count(&path, &anchor1, &parsed.messages, &frames).unwrap();
     assert_eq!(cut1, 7, "1 号轮的结束位置 = 2 号轮（纯图片轮）所在行");
@@ -119,6 +121,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex(""),
         seq_hint: Some(5),
         tail_occurrence: None,
+        ..Default::default()
     };
     let cut2 = fork_keep_count(&path, &anchor2, &parsed.messages, &frames).unwrap();
     assert_eq!(cut2, 8, "2 号轮的结束位置 = 3 号轮（你能干啥）所在行");
@@ -142,6 +145,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("你能干啥"),
         seq_hint: Some(6),
         tail_occurrence: None,
+        ..Default::default()
     };
     let cut = fork_keep_count(&path, &anchor, &parsed.messages, &frames)
         .expect("锚点必须命中：文本与转录本逐字一致");
@@ -173,6 +177,7 @@ fn claude_fork_cut_keeps_exactly_the_anchored_turn() {
         user_text_sha256: text_sha256_hex("转录本里没有这句话"),
         seq_hint: None,
         tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count(&path, &missing, &parsed.messages, &frames),
@@ -228,6 +233,7 @@ fn claude_fork_cut_keeps_the_whole_file_at_the_last_turn() {
         user_text_sha256: text_sha256_hex("你好"),
         seq_hint: Some(1),
         tail_occurrence: None,
+        ..Default::default()
     };
     let cut = fork_keep_count(&path, &anchor, &parsed.messages, &frames)
         .expect("锚点必须命中：文本与转录本逐字一致");

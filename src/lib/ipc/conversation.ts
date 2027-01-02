@@ -90,6 +90,13 @@ export interface Message {
   /** Engine call id, shared by live events and transcript rows when available.
    *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
+  /** Native transcript entry id (e.g. Pi JSONL `entry.id`), used to anchor forks
+   *  directly to the clicked record rather than guessing by text. */
+  entryId?: string;
+  /** True when Pi's `context_edit` removed this entry from model context (`replacement: null`). */
+  contextOmitted?: boolean;
+  /** True when Pi's `context_edit` replaced this entry's content for model context. */
+  contextEdited?: boolean;
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;
@@ -361,6 +368,17 @@ export interface SendResult {
 export interface CodexForkChannel {
   providerId: string;
   modelProvider: string;
+}
+
+/** 分叉锚点：优先通过已保存记录 ID 定位，无 ID 时按归一化用户文本 + 计数与回答摘要校验。 */
+export interface ForkAnchor {
+  userTextSha256: string;
+  seqHint?: number;
+  tailOccurrence?: number;
+  sameTextCount?: number;
+  userEntryId?: string;
+  assistantEntryId?: string;
+  assistantTextSha256?: string;
 }
 
 /** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本

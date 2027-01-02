@@ -525,10 +525,6 @@ pub(crate) fn register_fork_landing_with_path(
                 &branch_custom_title(title, &source),
             )?;
         }
-    } else if engine == "pi" {
-        if let Some(path) = target.as_deref() {
-            append_pi_session_info(path, &branch_custom_title(title, &source))?;
-        }
     }
     let row = branch_row(engine, target.as_deref(), &frames, &source, title)?;
     insert_branch_rows(

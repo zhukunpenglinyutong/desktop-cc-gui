@@ -57,6 +57,7 @@ fn pi_assistant_line(
             "role": "assistant",
             "model": "claude-sonnet-4-5",
             "content": [{ "type": "text", "text": text }],
+            "stopReason": "stop",
             "usage": {
                 "input": 100,
                 "output": 40,
@@ -70,6 +71,55 @@ fn pi_assistant_line(
     .to_string()
 }
 
+fn pi_tool_call_line(
+    id: &str,
+    parent_id: &str,
+    call_id: &str,
+    text: Option<&str>,
+    stop_reason: &str,
+    ts: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = text {
+        parts.push(serde_json::json!({ "type": "text", "text": t }));
+    }
+    parts.push(serde_json::json!({
+        "type": "toolCall",
+        "id": call_id,
+        "name": "read",
+        "arguments": { "path": "README.md" }
+    }));
+    serde_json::json!({
+        "type": "message",
+        "id": id,
+        "parentId": parent_id,
+        "timestamp": ts,
+        "message": {
+            "role": "assistant",
+            "content": parts,
+            "stopReason": stop_reason
+        }
+    })
+    .to_string()
+}
+
+fn pi_tool_result_line(id: &str, parent_id: &str, call_id: &str, text: &str, ts: &str) -> String {
+    serde_json::json!({
+        "type": "message",
+        "id": id,
+        "parentId": parent_id,
+        "timestamp": ts,
+        "message": {
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": "read",
+            "content": [{ "type": "text", "text": text }],
+            "isError": false
+        }
+    })
+    .to_string()
+}
+
 fn read_json_lines(path: &Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(path)
         .unwrap()
@@ -78,12 +128,53 @@ fn read_json_lines(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn register_pi_source(
+    db: &crate::db::Db,
+    session_id: &str,
+    workspace_path: &str,
+    path: &Path,
+    title: &str,
+    message_count: i64,
+) {
+    db.0.lock()
+        .execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                 file_size, file_mtime_ms, title, preview, message_count)
+             VALUES('pi', ?1, ?2, ?3, 0, 0, ?4, '', ?5)",
+            rusqlite::params![
+                session_id,
+                workspace_path,
+                path.to_string_lossy().into_owned(),
+                title,
+                message_count
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fork_support_table_registers_pi_and_all_expected_engines() {
+    for engine in ["claude", "codex", "dsh", "pi"] {
+        assert!(
+            fork_support(engine).is_some(),
+            "fork_support must actually register {engine}"
+        );
+    }
+    let mut engines: Vec<&str> = FORK_SUPPORT.iter().map(|s| s.engine).collect();
+    engines.sort_unstable();
+    assert_eq!(engines, ["claude", "codex", "dsh", "pi"]);
+}
+
 #[test]
 fn pi_source_id_validation_matches_pi_cli_rules() {
+    // 两版 Pi 的 `--session-id` 均接受 `custom.jsonl` / `custom.JSONL`，
+    // 源 ID 语法校验与 `--session` 的路径解析分开。
     for valid in [
         "01a262dc-8837-77b0-87d1-a8737ce2d44e",
         "3f7a1c2e-9b44-4d18-8a55-6c0d2e7b91af",
         "my_session-1.2",
+        "custom.jsonl",
+        "custom.JSONL",
         "a",
         "9",
     ] {
@@ -99,8 +190,6 @@ fn pi_source_id_validation_matches_pi_cli_rules() {
         "has/slash",
         "has\\backslash",
         "has space",
-        "session.jsonl",
-        "session.JSONL",
         "中文会话",
     ] {
         assert!(!pi_source_id_ok(invalid), "expected invalid Pi id: {invalid}");
@@ -122,31 +211,6 @@ fn pi_fork_cut_keeps_exactly_the_anchored_turn() {
         "message": { "role": "system", "content": "", "sections": { "preamble": "You are Pi." } }
     })
     .to_string();
-    let tool_call = serde_json::json!({
-        "type": "message",
-        "id": "a1a",
-        "parentId": "u1",
-        "timestamp": "2026-12-11T02:09:02.000Z",
-        "message": {
-            "role": "assistant",
-            "content": [{ "type": "toolCall", "id": "tc1", "name": "read", "arguments": { "path": "README.md" } }]
-        }
-    })
-    .to_string();
-    let tool_result = serde_json::json!({
-        "type": "message",
-        "id": "tr1",
-        "parentId": "a1a",
-        "timestamp": "2026-12-11T02:09:03.000Z",
-        "message": {
-            "role": "toolResult",
-            "toolCallId": "tc1",
-            "toolName": "read",
-            "content": [{ "type": "text", "text": "readme body" }],
-            "isError": false
-        }
-    })
-    .to_string();
     let compaction = serde_json::json!({
         "type": "compaction",
         "id": "c1",
@@ -155,15 +219,6 @@ fn pi_fork_cut_keeps_exactly_the_anchored_turn() {
         "summary": "Compacted turn 1",
         "firstKeptEntryId": "u1",
         "tokensBefore": 1200
-    })
-    .to_string();
-    let async_status = serde_json::json!({
-        "type": "custom_message",
-        "id": "cm1",
-        "parentId": "c1",
-        "timestamp": "2026-12-11T02:09:06.000Z",
-        "customType": "async-result",
-        "content": "<task-result id=\"bg-1\" status=\"completed\">ok</task-result>"
     })
     .to_string();
     let model_change = serde_json::json!({
@@ -181,36 +236,37 @@ fn pi_fork_cut_keeps_exactly_the_anchored_turn() {
         pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
         // 1 system
         system,
-        // 2 turn 0: user + toolCall + toolResult + assistant + compaction + async status
+        // 2..5 turn 0: user + toolCall + toolResult + assistant
         pi_user_line("u1", Some("sys1"), "检查 README", "2026-12-11T02:09:01.000Z"),
-        tool_call,
-        tool_result,
+        pi_tool_call_line("a1a", "u1", "tc1", None, "toolUse", "2026-12-11T02:09:02.000Z"),
+        pi_tool_result_line("tr1", "a1a", "tc1", "readme body", "2026-12-11T02:09:03.000Z"),
         pi_assistant_line("a1b", "tr1", "已检查 README", "2026-12-11T02:09:04.000Z", 1765000004000),
+        // 6 compaction after a1b
         compaction,
-        async_status,
-        // 8 turn 1: image-only user turn
-        pi_image_only_user_line("u2", Some("cm1"), "2026-12-11T02:09:07.000Z"),
+        // 7..8 turn 1: image-only user turn
+        pi_image_only_user_line("u2", Some("c1"), "2026-12-11T02:09:07.000Z"),
         pi_assistant_line("a2", "u2", "收到图片", "2026-12-11T02:09:08.000Z", 1765000008000),
-        // 10 model_change
+        // 9 model_change
         model_change,
-        // 11 turn 2: final turn
+        // 10..11 turn 2: final turn
         pi_user_line("u3", Some("mc1"), "继续重构", "2026-12-11T02:09:12.000Z"),
         pi_assistant_line("a3", "u3", "开始重构", "2026-12-11T02:09:13.000Z", 1765000013000),
     ];
-    let body = lines.join("\n") + "\n";
-    std::fs::write(&path, &body).unwrap();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
 
     let frames = std::collections::HashSet::new();
     let parsed = crate::history::parse_session_file("pi", &path, &frames).unwrap();
 
-    // 锚定第 0 轮：切在第 8 行（纯图片轮）之前，保留完整工具对、compaction 与 async-result。
+    // 锚定第 0 轮回答 a1b：精确止于 a1b（保留工具调用与工具结果）。
     let anchor0 = ForkAnchor {
         user_text_sha256: text_sha256_hex("检查 README"),
-        seq_hint: None,
-        tail_occurrence: None,
+        user_entry_id: Some("u1".into()),
+        assistant_entry_id: Some("a1b".into()),
+        assistant_text_sha256: Some(text_sha256_hex("已检查 README")),
+        ..Default::default()
     };
     let cut0 = fork_keep_count_pi(&path, &anchor0, &parsed.messages, &frames).unwrap();
-    assert_eq!(cut0, 8);
+    assert_eq!(cut0, 6);
     let target0 = new_bare_uuid();
     let branch0 = pi_copy_prefix(&path, &target0, cut0).unwrap();
     let branch0_msgs = crate::history::parse_session_file("pi", &branch0, &frames)
@@ -225,8 +281,6 @@ fn pi_fork_cut_keeps_exactly_the_anchored_turn() {
             ("user", "检查 README"),
             ("tool", "read"),
             ("assistant", "已检查 README"),
-            ("__compact_summary__", "Compacted turn 1"),
-            ("__agent_status__", ""),
         ]
     );
     assert!(
@@ -234,20 +288,11 @@ fn pi_fork_cut_keeps_exactly_the_anchored_turn() {
         "toolResult must remain paired with its toolCall in the forked branch"
     );
 
-    // 锚定第 1 轮（纯图片轮）：切在第 11 行（第 2 轮）之前，确保图片轮不会错位。
-    let anchor1 = ForkAnchor {
-        user_text_sha256: text_sha256_hex(""),
-        seq_hint: None,
-        tail_occurrence: None,
-    };
-    let cut1 = fork_keep_count_pi(&path, &anchor1, &parsed.messages, &frames).unwrap();
-    assert_eq!(cut1, 11);
-
-    // 锚定最后一轮：返回哨兵 `usize::MAX`（整份搬走）。
+    // 锚定最后一轮回答 a3：返回哨兵 `usize::MAX`。
     let anchor2 = ForkAnchor {
         user_text_sha256: text_sha256_hex("继续重构"),
-        seq_hint: None,
-        tail_occurrence: None,
+        assistant_entry_id: Some("a3".into()),
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count_pi(&path, &anchor2, &parsed.messages, &frames),
@@ -257,8 +302,7 @@ fn pi_fork_cut_keeps_exactly_the_anchored_turn() {
     // 找不到的锚点返回 None，绝不退化成 tip。
     let missing = ForkAnchor {
         user_text_sha256: text_sha256_hex("不存在的消息"),
-        seq_hint: None,
-        tail_occurrence: None,
+        ..Default::default()
     };
     assert_eq!(
         fork_keep_count_pi(&path, &missing, &parsed.messages, &frames),
@@ -288,12 +332,15 @@ fn pi_branch_path_uses_utc_timestamp_in_source_dir() {
 }
 
 #[test]
-fn pi_copy_prefix_rewrites_session_header_and_rejects_missing_header() {
+fn pi_fork_strips_leading_title_line_so_session_is_first_record_and_rejects_invalid_head() {
     let dir = std::env::temp_dir().join(format!("ccgui-pi-head-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
 
-    // 带前置 `title` 行的 Pi 会话：必须改写 `type == "session"` 行而不是假设第 0 行。
-    let src_id = "custom_pi-session.1";
+    // 兼容性问题：源会话在 `session` 前面有旧式 `title` 行时，
+    // 分支必须以 `type == "session"` 为第 0 行，并通过末尾 `session_info` 保留标题，
+    // 否则 Pi 1.8.0 / 1.12.0 按 ID 找不到、按路径打开也会报无效会话。
+    let src_id = "custom.JSONL";
     let source = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
     let title_line = serde_json::json!({ "type": "title", "title": "原标题" }).to_string();
     let header_line = serde_json::json!({
@@ -305,35 +352,723 @@ fn pi_copy_prefix_rewrites_session_header_and_rejects_missing_header() {
         "extraField": "keep-me"
     })
     .to_string();
-    let user_line = pi_user_line("u1", None, "hello", "2026-12-11T02:09:01.000Z");
-    std::fs::write(&source, format!("{title_line}\n{header_line}\n{user_line}\n")).unwrap();
+    let body = [
+        title_line,
+        header_line,
+        pi_user_line("u1", None, "hello", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "hi", "2026-12-11T02:09:02.000Z", 1765000002000),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&source, &body).unwrap();
+    register_pi_source(&db, src_id, "/repo/project", &source, "原标题", 2);
 
-    let target = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
-    let written = pi_copy_prefix(&source, target, usize::MAX).unwrap();
-    let lines = read_json_lines(&written);
-    assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0]["type"], "title");
-    assert_eq!(lines[1]["type"], "session");
-    assert_eq!(lines[1]["version"], 3);
-    assert_eq!(lines[1]["id"], target);
-    assert_eq!(lines[1]["cwd"], "/repo/project");
-    assert_eq!(lines[1]["extraField"], "keep-me");
-    assert_eq!(lines[1]["parentSession"], source.to_string_lossy().as_ref());
-    assert_ne!(lines[1]["timestamp"], "2026-12-11T02:09:00.000Z");
-    assert_eq!(lines[2]["id"], "u1");
-
-    // 缺少 `type == "session"` 头部的损坏文件：报错且不留孤儿文件。
-    let broken = dir.join("broken.jsonl");
-    std::fs::write(&broken, format!("{user_line}\n")).unwrap();
-    let target2 = "9b2c3d4e-5f60-4b7c-8d9e-0f1a2b3c4d5e";
-    let err = pi_copy_prefix(&broken, target2, usize::MAX).unwrap_err();
-    assert!(err.contains("缺少 Pi 会话头"), "{err}");
+    let plan = fork_session_blocking(&db, "pi", src_id, None, None).unwrap();
+    assert!(is_uuid(&plan.target_session_id));
+    let meta = crate::history::reader::session_meta_by_id(&db, "pi", &plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    let lines = read_json_lines(Path::new(&meta.file_path));
+    assert_eq!(lines[0]["type"], "session", "session 必须是首条有效记录");
+    assert_eq!(lines[0]["id"], plan.target_session_id);
+    assert_eq!(lines[0]["cwd"], "/repo/project");
+    assert_eq!(lines[0]["extraField"], "keep-me");
+    assert_eq!(lines[0]["parentSession"], source.to_string_lossy().as_ref());
     assert!(
-        !std::fs::read_dir(&dir)
+        !lines.iter().any(|l| l["type"] == "title"),
+        "分支文件不得保留前置 title 行"
+    );
+    let last = lines.last().unwrap();
+    assert_eq!(last["type"], "session_info");
+    assert_eq!(last["parentId"], "a1");
+    assert_eq!(last["name"], "原标题 (fork #1)");
+
+    // 首条记录既不是 `session` 也不是可转换的 `title` → 登记前报错且不留孤儿文件。
+    let broken_id = "broken-head";
+    let broken = dir.join("broken.jsonl");
+    std::fs::write(
+        &broken,
+        format!("{}\n", pi_user_line("u1", None, "hello", "2026-12-11T02:09:01.000Z")),
+    )
+    .unwrap();
+    register_pi_source(&db, broken_id, "/repo/project", &broken, "broken", 1);
+    let err = fork_session_blocking(&db, "pi", broken_id, None, None).unwrap_err();
+    assert!(err.contains("会话头"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_at_assistant_reply_keeps_selected_reply_despite_sibling_branch_summary() {
+    // 评审问题 #1 精确复现：
+    // 第 2 问 u2 -> 工具调用 a2_tool -> 工具结果 tr2 -> 第 2 答 a2_reply；
+    // 再用 `/tree` 回到 tr2 追加与 a2_reply 并列的 branch_summary(parentId="tr2")。
+    // 从第 2 答分叉，必须保留 u2 / a2_tool / tr2 / a2_reply，绝不能丢掉第 2 答。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "01a262dc-8837-77b0-87d1-a8737ce2d44e";
+    let path = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
+
+    let sibling_summary = serde_json::json!({
+        "type": "branch_summary",
+        "id": "bs_sib",
+        "parentId": "tr2",
+        "fromId": "a2_reply",
+        "timestamp": "2026-12-11T02:09:06.000Z",
+        "summary": "Switched away after tool result"
+    })
+    .to_string();
+    let body = [
+        pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "第一问", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+        pi_user_line("u2", Some("a1"), "第二问", "2026-12-11T02:09:03.000Z"),
+        pi_tool_call_line("a2_tool", "u2", "tc2", None, "toolUse", "2026-12-11T02:09:04.000Z"),
+        pi_tool_result_line("tr2", "a2_tool", "tc2", "tool output", "2026-12-11T02:09:04.500Z"),
+        pi_assistant_line("a2_reply", "tr2", "第二答", "2026-12-11T02:09:05.000Z", 1765000005000),
+        sibling_summary,
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path, &body).unwrap();
+    register_pi_source(&db, src_id, "/ws", &path, "第一问", 5);
+
+    // 方式 A：带被点击的助手记录 ID（常规历史页路径）
+    let by_id = ForkAnchor {
+        user_text_sha256: text_sha256_hex("第二问"),
+        user_entry_id: Some("u2".into()),
+        assistant_entry_id: Some("a2_reply".into()),
+        assistant_text_sha256: Some(text_sha256_hex("第二答")),
+        ..Default::default()
+    };
+    // 方式 B：不带记录 ID，仅靠用户文本 + 助手文本摘要（流式刚结束未重载兜底）
+    let by_text = ForkAnchor {
+        user_text_sha256: text_sha256_hex("第二问"),
+        assistant_text_sha256: Some(text_sha256_hex("第二答")),
+        ..Default::default()
+    };
+
+    for anchor in [by_id, by_text] {
+        let plan = fork_session_blocking(&db, "pi", src_id, Some(&anchor), None).unwrap();
+        let meta = crate::history::reader::session_meta_by_id(&db, "pi", &plan.target_session_id)
+            .unwrap()
+            .unwrap();
+        let out_lines = read_json_lines(Path::new(&meta.file_path));
+        let non_meta_ids: Vec<&str> = out_lines
+            .iter()
+            .skip(1)
+            .filter(|v| v["type"] != "session_info")
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            non_meta_ids,
+            ["u1", "a1", "u2", "a2_tool", "tr2", "a2_reply"],
+            "必须保留所选回答 a2_reply，绝不能被并列 branch_summary 顶替"
+        );
+        let parsed = crate::history::parse_session_file(
+            "pi",
+            Path::new(&meta.file_path),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.messages.last().map(|m| m.text.as_str()),
+            Some("第二答")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_repeated_prompts_handle_unflushed_tail_and_trailing_whitespace() {
+    // 评审问题 #2 两个复现用例：
+    // (1) 连发三次「继续」，磁盘只有前两条，前端已显示第三条（sameTextCount=3, tailOccurrence=1）点第二答：
+    //     - 有 assistant_entry_id 时直接精准命中第二答；
+    //     - 无 assistant_entry_id 时拒绝盲猜，明确报错提示刷新重试，绝不退回第一轮。
+    // (2) 第二次输入末尾带空格和换行 `"继续 \n"`：前后端按 trim 统一归一化，
+    //     点第一答不带入第二答，点第二答不报找不到。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "pi-dup-ws";
+    let path = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
+    let body = [
+        pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "继续", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+        pi_user_line("u2", Some("a1"), "继续 \n", "2026-12-11T02:09:03.000Z"),
+        pi_assistant_line("a2", "u2", "第二答", "2026-12-11T02:09:04.000Z", 1765000004000),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path, &body).unwrap();
+    register_pi_source(&db, src_id, "/ws", &path, "继续", 4);
+
+    // (1a) 无 ID 且磁盘条数(2) < 前端同文本数(3)：必须报错提示刷新，不能静默选第一轮。
+    let stale_no_id = ForkAnchor {
+        user_text_sha256: text_sha256_hex("继续"),
+        seq_hint: Some(3),
+        tail_occurrence: Some(1),
+        same_text_count: Some(3),
+        assistant_text_sha256: Some(text_sha256_hex("第二答")),
+        ..Default::default()
+    };
+    let err = fork_session_blocking(&db, "pi", src_id, Some(&stale_no_id), None).unwrap_err();
+    assert!(err.contains("刷新"), "无法确认时应提示刷新重试: {err}");
+
+    // (1b) 带已保存的 assistant_entry_id（即使前端已显示未落盘的第三问）：仍精准分叉到第二答！
+    let with_id = ForkAnchor {
+        user_text_sha256: text_sha256_hex("继续"),
+        seq_hint: Some(3),
+        tail_occurrence: Some(1),
+        same_text_count: Some(3),
+        user_entry_id: Some("u2".into()),
+        assistant_entry_id: Some("a2".into()),
+        assistant_text_sha256: Some(text_sha256_hex("第二答")),
+    };
+    let plan2 = fork_session_blocking(&db, "pi", src_id, Some(&with_id), None).unwrap();
+    let meta2 = crate::history::reader::session_meta_by_id(&db, "pi", &plan2.target_session_id)
+        .unwrap()
+        .unwrap();
+    let msgs2 = crate::history::parse_session_file("pi", Path::new(&meta2.file_path), &Default::default())
+        .unwrap()
+        .messages;
+    assert_eq!(
+        msgs2.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        ["继续", "第一答", "继续", "第二答"]
+    );
+
+    // (2a) 第二次输入带尾空格换行，点第一答（不带 ID、按归一化文本计数 tail=1, count=2）：只留第一轮。
+    let first_by_norm = ForkAnchor {
+        user_text_sha256: text_sha256_hex("继续"),
+        seq_hint: Some(1),
+        tail_occurrence: Some(1),
+        same_text_count: Some(2),
+        assistant_text_sha256: Some(text_sha256_hex("第一答")),
+        ..Default::default()
+    };
+    let plan1 = fork_session_blocking(&db, "pi", src_id, Some(&first_by_norm), None).unwrap();
+    let meta1 = crate::history::reader::session_meta_by_id(&db, "pi", &plan1.target_session_id)
+        .unwrap()
+        .unwrap();
+    let msgs1 = crate::history::parse_session_file("pi", Path::new(&meta1.file_path), &Default::default())
+        .unwrap()
+        .messages;
+    assert_eq!(
+        msgs1.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        ["继续", "第一答"]
+    );
+
+    // (2b) 点第二答（归一化后 sha256("继续"), tail=0, count=2）：精准命中第二轮，不报找不到。
+    let second_by_norm = ForkAnchor {
+        user_text_sha256: text_sha256_hex("继续"),
+        seq_hint: Some(3),
+        tail_occurrence: Some(0),
+        same_text_count: Some(2),
+        assistant_text_sha256: Some(text_sha256_hex("第二答")),
+        ..Default::default()
+    };
+    let plan2_norm = fork_session_blocking(&db, "pi", src_id, Some(&second_by_norm), None).unwrap();
+    let meta2_norm =
+        crate::history::reader::session_meta_by_id(&db, "pi", &plan2_norm.target_session_id)
+            .unwrap()
+            .unwrap();
+    let msgs2_norm = crate::history::parse_session_file(
+        "pi",
+        Path::new(&meta2_norm.file_path),
+        &Default::default(),
+    )
+    .unwrap()
+    .messages;
+    assert_eq!(
+        msgs2_norm.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        ["继续", "第一答", "继续", "第二答"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_rejects_incomplete_tool_call_cycles_broken_links_and_duplicate_ids() {
+    // 评审问题 #3：未配对 toolCall、环路、断链、重复 ID 必须全部明确报错且不留文件或 DB 记录。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p3-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+
+    let assert_rejected_cleanly = |case_id: &str, body: &str, at: Option<&ForkAnchor>, needle: &str| {
+        let case_dir = dir.join(case_id);
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let src_path = case_dir.join(format!("2026-12-11T02-09-00-000Z_{case_id}.jsonl"));
+        std::fs::write(&src_path, body).unwrap();
+        register_pi_source(&db, case_id, "/ws", &src_path, case_id, 2);
+
+        let err = fork_session_blocking(&db, "pi", case_id, at, None)
+            .expect_err(&format!("{case_id} must be rejected"));
+        assert!(err.contains(needle), "{case_id}: expected `{needle}`, got `{err}`");
+
+        let jsonls: Vec<PathBuf> = std::fs::read_dir(&case_dir)
             .unwrap()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(target2)),
-        "失败后不得残留孤儿文件"
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .collect();
+        assert_eq!(jsonls, vec![src_path], "{case_id}: 失败时不能留下任何分支文件");
+        let rows: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE engine='pi' AND session_id<>?1 AND title=?2",
+                rusqlite::params![case_id, case_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "{case_id}: 失败时不能留下任何分支登记记录");
+    };
+
+    // (a) 助手说完「让我先查一下」并发出 toolCall 后中断，无 toolResult 和最终回答
+    let incomplete_body = [
+        pi_header("inc-tool", "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "帮我查一下", "2026-12-11T02:09:01.000Z"),
+        pi_tool_call_line(
+            "a1",
+            "u1",
+            "tc_open",
+            Some("让我先查一下"),
+            "aborted",
+            "2026-12-11T02:09:02.000Z",
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    let inc_anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("帮我查一下"),
+        user_entry_id: Some("u1".into()),
+        assistant_entry_id: Some("a1".into()),
+        ..Default::default()
+    };
+    assert_rejected_cleanly("inc-tool", &incomplete_body, Some(&inc_anchor), "未完成的工具调用");
+
+    // (b) 环路：a <-> b 互相指向
+    let cycle_body = [
+        pi_header("cycle-id", "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("a", Some("b"), "Q1", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("b", "a", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
+    ]
+    .join("\n")
+        + "\n";
+    assert_rejected_cleanly("cycle-id", &cycle_body, None, "循环引用");
+
+    // (c) 断链：a1 的 parentId 指向不存在的条目
+    let broken_body = [
+        pi_header("broken-link", "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "Q1", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "missing_parent", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
+    ]
+    .join("\n")
+        + "\n";
+    assert_rejected_cleanly("broken-link", &broken_body, None, "断链");
+
+    // (d) 重复记录 ID
+    let dup_id_body = [
+        pi_header("dup-entry-id", "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("same", None, "Q1", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("same", "same", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
+    ]
+    .join("\n")
+        + "\n";
+    assert_rejected_cleanly("dup-entry-id", &dup_id_body, None, "重复记录 ID");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_snapshot_verifies_source_identity_cwd_and_isolates_concurrent_disk_mutations() {
+    // 评审问题 #4：
+    // 1. 源文件头被替换成不同 ID / 不同工作目录的会话 → 明确拒绝；
+    // 2. 源文件被截短到只剩会话头（0 条消息）→ 明确拒绝，绝不登记 0 消息空分支；
+    // 3. 定位与写出共享同一份快照：即使定位后源文件被追加一轮或截短，写出仍精确反映原快照。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p4-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+
+    // (1a) ID 不一致
+    let wrong_id_path = dir.join("wrong_id.jsonl");
+    std::fs::write(
+        &wrong_id_path,
+        [
+            pi_header("someone-else", "/ws", "2026-12-11T02:09:00.000Z"),
+            pi_user_line("u1", None, "Q1", "2026-12-11T02:09:01.000Z"),
+            pi_assistant_line("a1", "u1", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    register_pi_source(&db, "expected-id", "/ws", &wrong_id_path, "Q1", 2);
+    let err = fork_session_blocking(&db, "pi", "expected-id", None, None).unwrap_err();
+    assert!(err.contains("身份与登记记录不一致"), "{err}");
+
+    // (1b) 工作目录不一致
+    let wrong_cwd_path = dir.join("wrong_cwd.jsonl");
+    std::fs::write(
+        &wrong_cwd_path,
+        [
+            pi_header("cwd-src", "/other/repo", "2026-12-11T02:09:00.000Z"),
+            pi_user_line("u1", None, "Q1", "2026-12-11T02:09:01.000Z"),
+            pi_assistant_line("a1", "u1", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    register_pi_source(&db, "cwd-src", "/ws", &wrong_cwd_path, "Q1", 2);
+    let err = fork_session_blocking(&db, "pi", "cwd-src", None, None).unwrap_err();
+    assert!(err.contains("工作目录与登记记录不一致"), "{err}");
+
+    // (2) 截短到只剩会话头：必须拒绝，不能登记 0 消息空分支
+    let header_only_path = dir.join("header_only.jsonl");
+    std::fs::write(
+        &header_only_path,
+        pi_header("hdr-only", "/ws", "2026-12-11T02:09:00.000Z") + "\n",
+    )
+    .unwrap();
+    register_pi_source(&db, "hdr-only", "/ws", &header_only_path, "Q1", 0);
+    let err = fork_session_blocking(&db, "pi", "hdr-only", None, None).unwrap_err();
+    assert!(err.contains("没有可分叉的对话消息"), "{err}");
+
+    // (3) 单一快照隔离：prepare 拿到快照后，即使外部立即把源文件追加新轮或截短到只剩头，
+    //     write_with_title 写出的仍然是原快照对应的精确轮次。
+    let snap_dir = dir.join("snapshot-case");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    let snap_id = "snap-src";
+    let snap_path = snap_dir.join(format!("2026-12-11T02-09-00-000Z_{snap_id}.jsonl"));
+    let original = [
+        pi_header(snap_id, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "第一问", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&snap_path, &original).unwrap();
+    register_pi_source(&db, snap_id, "/ws", &snap_path, "第一问", 2);
+
+    let anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("第一问"),
+        assistant_entry_id: Some("a1".into()),
+        ..Default::default()
+    };
+    let prepared = prepare_pi_fork(&db, snap_id, Some(&anchor)).unwrap();
+    // 模拟定位与写出之间源文件被外部追加了第二轮：
+    let mutated = format!(
+        "{original}{}\n{}\n",
+        pi_user_line("u2", Some("a1"), "后来追加的问", "2026-12-11T02:09:10.000Z"),
+        pi_assistant_line("a2", "u2", "后来追加的答", "2026-12-11T02:09:11.000Z", 1765000011000),
+    );
+    std::fs::write(&snap_path, &mutated).unwrap();
+
+    let (_plan, written) = prepared.write_with_title("第一问 (fork #1)").unwrap();
+    let parsed = crate::history::parse_session_file("pi", &written, &Default::default()).unwrap();
+    assert_eq!(
+        parsed.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        ["第一问", "第一答"],
+        "定位后磁盘追加的新轮次绝不能混进分支"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_excludes_standalone_bash_execution_after_selected_reply() {
+    // 评审问题 #5：第二答与第三问之间插入独立的 `bashExecution`，从第二答分叉应止于第二答，
+    // 绝不把独立的 `bashExecution` 带进分支上下文。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p5-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "pi-bash-exec";
+    let path = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
+
+    let bash_exec = serde_json::json!({
+        "type": "message",
+        "id": "b1",
+        "parentId": "a2",
+        "timestamp": "2026-12-11T02:09:04.500Z",
+        "message": {
+            "role": "bashExecution",
+            "command": "echo secret-cmd",
+            "output": "secret-cmd\n",
+            "exitCode": 0,
+            "cancelled": false,
+            "truncated": false,
+            "timestamp": 1765000004500_i64
+        }
+    })
+    .to_string();
+    let body = [
+        pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "第一问", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+        pi_user_line("u2", Some("a1"), "第二问", "2026-12-11T02:09:03.000Z"),
+        pi_assistant_line("a2", "u2", "第二答", "2026-12-11T02:09:04.000Z", 1765000004000),
+        bash_exec,
+        pi_user_line("u3", Some("b1"), "第三问", "2026-12-11T02:09:05.000Z"),
+        pi_assistant_line("a3", "u3", "第三答", "2026-12-11T02:09:06.000Z", 1765000006000),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path, &body).unwrap();
+    register_pi_source(&db, src_id, "/ws", &path, "第一问", 6);
+
+    for anchor in [
+        ForkAnchor {
+            user_text_sha256: text_sha256_hex("第二问"),
+            user_entry_id: Some("u2".into()),
+            assistant_entry_id: Some("a2".into()),
+            assistant_text_sha256: Some(text_sha256_hex("第二答")),
+            ..Default::default()
+        },
+        ForkAnchor {
+            user_text_sha256: text_sha256_hex("第二问"),
+            assistant_text_sha256: Some(text_sha256_hex("第二答")),
+            ..Default::default()
+        },
+    ] {
+        let plan = fork_session_blocking(&db, "pi", src_id, Some(&anchor), None).unwrap();
+        let meta = crate::history::reader::session_meta_by_id(&db, "pi", &plan.target_session_id)
+            .unwrap()
+            .unwrap();
+        let lines = read_json_lines(Path::new(&meta.file_path));
+        assert!(
+            !lines.iter().any(|l| l["message"]["role"] == "bashExecution"),
+            "分支绝不能把第二答之后的独立 bashExecution 带入上下文"
+        );
+        let ids: Vec<&str> = lines
+            .iter()
+            .skip(1)
+            .filter(|l| l["type"] != "session_info")
+            .map(|l| l["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["u1", "a1", "u2", "a2"]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_and_history_preserve_context_edit_rewrites_and_omissions() {
+    // 兼容性问题 #7：Pi 的 `context_edit` 改写或移除回答后，
+    // 历史解析器与分叉后的新分支必须保留编辑结果，并清晰标记 `context_edited` / `context_omitted`。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p7-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "pi-ctx-edit";
+    let path = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
+
+    let edit_a1 = serde_json::json!({
+        "type": "context_edit",
+        "id": "ce1",
+        "parentId": "a1",
+        "timestamp": "2026-12-11T02:09:02.500Z",
+        "targetId": "a1",
+        "replacement": { "content": "改写后的第一答" }
+    })
+    .to_string();
+    let omit_a2 = serde_json::json!({
+        "type": "context_edit",
+        "id": "ce2",
+        "parentId": "a2",
+        "timestamp": "2026-12-11T02:09:04.500Z",
+        "targetId": "a2",
+        "replacement": null
+    })
+    .to_string();
+    let body = [
+        pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "第一问", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "原始第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+        edit_a1,
+        pi_user_line("u2", Some("ce1"), "第二问", "2026-12-11T02:09:03.000Z"),
+        pi_assistant_line("a2", "u2", "将被移除的第二答", "2026-12-11T02:09:04.000Z", 1765000004000),
+        omit_a2,
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path, &body).unwrap();
+    register_pi_source(&db, src_id, "/ws", &path, "第一问", 4);
+
+    // 源会话历史解析即应反映 context_edit 并透传 entry_id
+    let src_parsed = crate::history::parse_session_file("pi", &path, &Default::default()).unwrap();
+    assert_eq!(src_parsed.messages[1].text, "改写后的第一答");
+    assert!(src_parsed.messages[1].context_edited);
+    assert!(!src_parsed.messages[1].context_omitted);
+    assert_eq!(src_parsed.messages[1].entry_id.as_deref(), Some("a1"));
+    assert_eq!(src_parsed.messages[3].text, "将被移除的第二答");
+    assert!(src_parsed.messages[3].context_omitted);
+    assert_eq!(src_parsed.messages[3].entry_id.as_deref(), Some("a2"));
+
+    // 从第二答分叉：分支必须保留 ce1 与紧随 a2 的 ce2，重读分支后界面与 Pi 上下文完全一致
+    let anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("第二问"),
+        user_entry_id: Some("u2".into()),
+        assistant_entry_id: Some("a2".into()),
+        assistant_text_sha256: Some(text_sha256_hex("将被移除的第二答")),
+        ..Default::default()
+    };
+    let plan = fork_session_blocking(&db, "pi", src_id, Some(&anchor), None).unwrap();
+    let meta = crate::history::reader::session_meta_by_id(&db, "pi", &plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    let branch_lines = read_json_lines(Path::new(&meta.file_path));
+    assert!(branch_lines.iter().any(|l| l["id"] == "ce1"));
+    assert!(branch_lines.iter().any(|l| l["id"] == "ce2"));
+
+    let branch_parsed =
+        crate::history::parse_session_file("pi", Path::new(&meta.file_path), &Default::default())
+            .unwrap();
+    assert_eq!(branch_parsed.messages[1].text, "改写后的第一答");
+    assert!(branch_parsed.messages[1].context_edited);
+    assert!(branch_parsed.messages[3].context_omitted);
+
+    // 后续轮次（第 3 轮之后）才回过头改写第 1 答时，从第 2 答分叉也必须保留该活跃编辑，
+    // 保证源会话界面、分支界面与 Pi 恢复三者一致。
+    let src_id_later = "pi-ctx-edit-later";
+    let path_later = dir.join(format!("2026-12-11T02-10-00-000Z_{src_id_later}.jsonl"));
+    let late_edit_a1 = serde_json::json!({
+        "type": "context_edit",
+        "id": "ce3",
+        "parentId": "a3",
+        "timestamp": "2026-12-11T02:09:07.000Z",
+        "targetId": "a1",
+        "replacement": { "content": "第3轮之后改写的第一答" }
+    })
+    .to_string();
+    let later_body = [
+        pi_header(src_id_later, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "第一问", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "原始第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+        pi_user_line("u2", Some("a1"), "第二问", "2026-12-11T02:09:03.000Z"),
+        pi_assistant_line("a2", "u2", "第二答", "2026-12-11T02:09:04.000Z", 1765000004000),
+        pi_user_line("u3", Some("a2"), "第三问", "2026-12-11T02:09:05.000Z"),
+        pi_assistant_line("a3", "u3", "第三答", "2026-12-11T02:09:06.000Z", 1765000006000),
+        late_edit_a1,
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path_later, &later_body).unwrap();
+    register_pi_source(&db, src_id_later, "/ws", &path_later, "第一问", 6);
+
+    let anchor_later = ForkAnchor {
+        user_text_sha256: text_sha256_hex("第二问"),
+        user_entry_id: Some("u2".into()),
+        assistant_entry_id: Some("a2".into()),
+        assistant_text_sha256: Some(text_sha256_hex("第二答")),
+        ..Default::default()
+    };
+    let later_plan = fork_session_blocking(&db, "pi", src_id_later, Some(&anchor_later), None).unwrap();
+    let later_meta = crate::history::reader::session_meta_by_id(&db, "pi", &later_plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    let later_parsed =
+        crate::history::parse_session_file("pi", Path::new(&later_meta.file_path), &Default::default())
+            .unwrap();
+    assert_eq!(later_parsed.messages.len(), 4);
+    assert_eq!(later_parsed.messages[1].text, "第3轮之后改写的第一答");
+    assert!(later_parsed.messages[1].context_edited);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pi_fork_follows_current_label_state_and_does_not_resurrect_cleared_labels() {
+    // 评审跟进点 #9：第一答加书签 bm1、第二答加书签 bm2、第三轮后清除 bm1，再从第二答分叉：
+    // 旧书签 bm1 不得复活，bm2 保留，且指向被剥离 label 的 compaction.firstKeptEntryId 正确修正。
+    let dir = std::env::temp_dir().join(format!("ccgui-pi-p9-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "pi-labels";
+    let path = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
+
+    let label_a1 = serde_json::json!({
+        "type": "label",
+        "id": "lbl1",
+        "parentId": "a1",
+        "timestamp": "2026-12-11T02:09:02.500Z",
+        "targetId": "a1",
+        "label": "bm1"
+    })
+    .to_string();
+    let compaction = serde_json::json!({
+        "type": "compaction",
+        "id": "c1",
+        "parentId": "u2",
+        "timestamp": "2026-12-11T02:09:03.500Z",
+        "summary": "summary",
+        "firstKeptEntryId": "lbl1",
+        "tokensBefore": 500
+    })
+    .to_string();
+    let label_a2 = serde_json::json!({
+        "type": "label",
+        "id": "lbl2",
+        "parentId": "a2",
+        "timestamp": "2026-12-11T02:09:04.500Z",
+        "targetId": "a2",
+        "label": "bm2"
+    })
+    .to_string();
+    let clear_a1 = serde_json::json!({
+        "type": "label",
+        "id": "lbl3",
+        "parentId": "a3",
+        "timestamp": "2026-12-11T02:09:07.000Z",
+        "targetId": "a1",
+        "label": null
+    })
+    .to_string();
+    let body = [
+        pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
+        pi_user_line("u1", None, "第一问", "2026-12-11T02:09:01.000Z"),
+        pi_assistant_line("a1", "u1", "第一答", "2026-12-11T02:09:02.000Z", 1765000002000),
+        label_a1,
+        pi_user_line("u2", Some("lbl1"), "第二问", "2026-12-11T02:09:03.000Z"),
+        compaction,
+        pi_assistant_line("a2", "c1", "第二答", "2026-12-11T02:09:04.000Z", 1765000004000),
+        label_a2,
+        pi_user_line("u3", Some("lbl2"), "第三问", "2026-12-11T02:09:05.000Z"),
+        pi_assistant_line("a3", "u3", "第三答", "2026-12-11T02:09:06.000Z", 1765000006000),
+        clear_a1,
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&path, &body).unwrap();
+    register_pi_source(&db, src_id, "/ws", &path, "第一问", 6);
+
+    let anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("第二问"),
+        user_entry_id: Some("u2".into()),
+        assistant_entry_id: Some("a2".into()),
+        ..Default::default()
+    };
+    let plan = fork_session_blocking(&db, "pi", src_id, Some(&anchor), None).unwrap();
+    let meta = crate::history::reader::session_meta_by_id(&db, "pi", &plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    let lines = read_json_lines(Path::new(&meta.file_path));
+
+    let labels: Vec<(&str, &str)> = lines
+        .iter()
+        .filter(|l| l["type"] == "label")
+        .map(|l| (l["targetId"].as_str().unwrap(), l["label"].as_str().unwrap()))
+        .collect();
+    assert_eq!(labels, vec![("a2", "bm2")], "已清除的 bm1 书签不得复活，bm2 必须保留");
+
+    let u2 = lines.iter().find(|l| l["id"] == "u2").unwrap();
+    assert_eq!(u2["parentId"], "a1", "剥离 lbl1 后 u2.parentId 必须重连到 a1");
+    let c1 = lines.iter().find(|l| l["id"] == "c1").unwrap();
+    assert_eq!(
+        c1["firstKeptEntryId"], "u2",
+        "指向被剥离 lbl1 的 compaction.firstKeptEntryId 必须重映射到 u2"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -350,7 +1085,6 @@ fn pi_fork_end_to_end_registers_discoverable_branch_and_deduplicates_usage() {
     let ws_str = ws_canon.to_string_lossy().into_owned();
 
     let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
-    // 刻意用非 UUID 的自定义 Pi session id 覆盖 `source_id_ok`。
     let src_id = "pi-custom-session-01";
     let src_path = sessions_dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
     let body = [
@@ -363,15 +1097,7 @@ fn pi_fork_end_to_end_registers_discoverable_branch_and_deduplicates_usage() {
     .join("\n")
         + "\n";
     std::fs::write(&src_path, &body).unwrap();
-
-    db.0.lock()
-        .execute(
-            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
-                 file_size, file_mtime_ms, title, preview, message_count)
-             VALUES('pi', ?1, ?2, ?3, 0, 0, '第一轮提问', '', 4)",
-            rusqlite::params![src_id, &ws_str, src_path.to_string_lossy().into_owned()],
-        )
-        .unwrap();
+    register_pi_source(&db, src_id, &ws_str, &src_path, "第一轮提问", 4);
     db.remember_session_model("pi", src_id, "anthropic/claude-sonnet-4-5", 1)
         .unwrap();
     db.remember_session_effort("pi", src_id, "high", 1).unwrap();
@@ -383,6 +1109,10 @@ fn pi_fork_end_to_end_registers_discoverable_branch_and_deduplicates_usage() {
         user_text_sha256: text_sha256_hex("第一轮提问"),
         seq_hint: Some(1),
         tail_occurrence: Some(0),
+        user_entry_id: Some("u1".into()),
+        assistant_entry_id: Some("a1".into()),
+        assistant_text_sha256: Some(text_sha256_hex("第一轮回答")),
+        ..Default::default()
     };
     let mid_plan = fork_session_blocking(&db, "pi", src_id, Some(&anchor), None).unwrap();
     assert_eq!(mid_plan.source_engine, "pi");
@@ -405,8 +1135,6 @@ fn pi_fork_end_to_end_registers_discoverable_branch_and_deduplicates_usage() {
     assert_eq!(mid_meta.model.as_deref(), Some("anthropic/claude-sonnet-4-5"));
     assert_eq!(mid_meta.effort.as_deref(), Some("high"));
     assert_eq!(frame_row_count(&db, "pi", &mid_plan.target_session_id), 1);
-
-    // 权限/恢复校验必须认出分支文件。
     assert!(
         crate::history::discovery::pi_resume_matches(
             mid_path,
@@ -416,7 +1144,6 @@ fn pi_fork_end_to_end_registers_discoverable_branch_and_deduplicates_usage() {
         "pi_resume_matches 必须接受分支文件"
     );
 
-    // 分支里只有第 1 轮消息；源文件一字未改。
     let mid_msgs = crate::history::parse_session_file("pi", mid_path, &Default::default())
         .unwrap()
         .messages;
@@ -426,17 +1153,11 @@ fn pi_fork_end_to_end_registers_discoverable_branch_and_deduplicates_usage() {
     );
     assert_eq!(std::fs::read_to_string(&src_path).unwrap(), body);
 
-    // 复制过来的助手记录保持原 `id`、`timestamp` 与 `message.timestamp` 不变，
-    // `usage_stats::parsers::pi` 据此产出相同的去重键，不会重复计费；
-    // 末尾追加的 `session_info` 挂在 `a1` 下，记录分支标题供 Pi CLI `/resume` 使用。
     let src_lines = read_json_lines(&src_path);
     let mid_lines = read_json_lines(mid_path);
     assert_eq!(mid_lines.len(), 4);
     assert_eq!(mid_lines[0]["id"], mid_plan.target_session_id);
-    assert_eq!(
-        mid_lines[0]["parentSession"],
-        src_path.to_string_lossy().as_ref()
-    );
+    assert_eq!(mid_lines[0]["parentSession"], src_path.to_string_lossy().as_ref());
     assert_eq!(mid_lines[1], src_lines[1]);
     assert_eq!(mid_lines[2], src_lines[2]);
     assert_eq!(mid_lines[3]["type"], "session_info");
@@ -474,17 +1195,12 @@ fn pi_tree_fork_excludes_off_branch_summary_and_prunes_abandoned_branches() {
     .to_string();
 
     let lines = vec![
-        // 0 header
         pi_header(src_id, "/ws", "2026-12-11T02:09:00.000Z"),
-        // 1..2 shared root turn
         pi_user_line("u1", None, "Q1", "2026-12-11T02:09:01.000Z"),
         pi_assistant_line("a1", "u1", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
-        // 3..4 abandoned /tree branch
         pi_user_line("u2", Some("a1"), "Q2-old", "2026-12-11T02:09:03.000Z"),
         pi_assistant_line("a2", "u2", "A2-old", "2026-12-11T02:09:04.000Z", 1765000004000),
-        // 5 branch_summary 挂在 a1 下（不属于 u2 子树）
         branch_summary,
-        // 6..7 active /tree branch
         pi_user_line("u3", Some("bs1"), "Q2-new", "2026-12-11T02:09:06.000Z"),
         pi_assistant_line("a3", "u3", "A2-new", "2026-12-11T02:09:07.000Z", 1765000007000),
     ];
@@ -492,59 +1208,31 @@ fn pi_tree_fork_excludes_off_branch_summary_and_prunes_abandoned_branches() {
     let frames = std::collections::HashSet::new();
     let parsed = crate::history::parse_session_file("pi", &path, &frames).unwrap();
 
-    // 1. 锚定旧分支 Q2-old：必须停在 a2（第 4 行），不能把挂在 a1 下的 bs1 吃进分支，
-    //    否则 Pi 会把 bs1 当成 leafId 而丢掉用户刚点的 Q2-old/A2-old。
+    // 1. 锚定旧分支 Q2-old：必须停在 a2，排除挂在 a1 下的 bs1。
     let anchor_old = ForkAnchor {
         user_text_sha256: text_sha256_hex("Q2-old"),
-        seq_hint: None,
-        tail_occurrence: None,
+        assistant_entry_id: Some("a2".into()),
+        ..Default::default()
     };
     let cut_old = fork_keep_count_pi(&path, &anchor_old, &parsed.messages, &frames).unwrap();
-    assert_eq!(cut_old, 5, "不能把跨分支的 branch_summary 纳入 Q2-old 的切点");
+    assert_eq!(cut_old, 5);
     let old_branch = pi_copy_prefix(&path, &new_bare_uuid(), cut_old).unwrap();
     let old_lines = read_json_lines(&old_branch);
-    let old_ids: Vec<&str> = old_lines
-        .iter()
-        .skip(1)
-        .map(|v| v["id"].as_str().unwrap())
-        .collect();
+    let old_ids: Vec<&str> = old_lines.iter().skip(1).map(|v| v["id"].as_str().unwrap()).collect();
     assert_eq!(old_ids, ["u1", "a1", "u2", "a2"]);
 
-    // 2. 锚定新分支 Q2-new（末轮）：剪掉废弃分支 u2/a2，只留活跃单链 u1->a1->bs1->u3->a3。
+    // 2. 锚定新分支 Q2-new（末轮）：剪掉废弃分支 u2/a2，只留活跃单链。
     let anchor_new = ForkAnchor {
         user_text_sha256: text_sha256_hex("Q2-new"),
-        seq_hint: None,
-        tail_occurrence: None,
+        assistant_entry_id: Some("a3".into()),
+        ..Default::default()
     };
     let cut_new = fork_keep_count_pi(&path, &anchor_new, &parsed.messages, &frames).unwrap();
     assert_eq!(cut_new, usize::MAX);
     let new_branch = pi_copy_prefix(&path, &new_bare_uuid(), cut_new).unwrap();
     let new_lines = read_json_lines(&new_branch);
-    let new_ids: Vec<&str> = new_lines
-        .iter()
-        .skip(1)
-        .map(|v| v["id"].as_str().unwrap())
-        .collect();
+    let new_ids: Vec<&str> = new_lines.iter().skip(1).map(|v| v["id"].as_str().unwrap()).collect();
     assert_eq!(new_ids, ["u1", "a1", "bs1", "u3", "a3"]);
-
-    // 3. 文件末尾紧跟一条跨分支 branch_summary（尚无 u3）：锚定 Q2-old 仍必须停在 a2，
-    //    不能返回 usize::MAX。
-    let trailing_path = dir.join("trailing_bs.jsonl");
-    let trailing_body = lines[..6].join("\n") + "\n";
-    std::fs::write(&trailing_path, &trailing_body).unwrap();
-    let trailing_parsed = crate::history::parse_session_file("pi", &trailing_path, &frames).unwrap();
-    let cut_trailing =
-        fork_keep_count_pi(&trailing_path, &anchor_old, &trailing_parsed.messages, &frames)
-            .unwrap();
-    assert_eq!(cut_trailing, 5);
-    let trailing_branch = pi_copy_prefix(&trailing_path, &new_bare_uuid(), cut_trailing).unwrap();
-    let trailing_lines = read_json_lines(&trailing_branch);
-    let trailing_ids: Vec<&str> = trailing_lines
-        .iter()
-        .skip(1)
-        .map(|v| v["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(trailing_ids, ["u1", "a1", "u2", "a2"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -588,8 +1276,7 @@ fn pi_v1_legacy_session_without_entry_ids_still_forks_cleanly() {
     let parsed = crate::history::parse_session_file("pi", &path, &frames).unwrap();
     let anchor = ForkAnchor {
         user_text_sha256: text_sha256_hex("v1 Q1"),
-        seq_hint: None,
-        tail_occurrence: None,
+        ..Default::default()
     };
     let cut = fork_keep_count_pi(&path, &anchor, &parsed.messages, &frames).unwrap();
     assert_eq!(cut, 3);
@@ -630,16 +1317,9 @@ fn pi_fork_appends_session_info_chained_to_leaf_and_overrides_source_name() {
     .join("\n")
         + "\n";
     std::fs::write(&src_path, &body).unwrap();
-    db.0.lock()
-        .execute(
-            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
-                 file_size, file_mtime_ms, title, preview, message_count)
-             VALUES('pi', ?1, '/ws', ?2, 0, 0, '主会话', '', 2)",
-            rusqlite::params![src_id, src_path.to_string_lossy().into_owned()],
-        )
-        .unwrap();
+    register_pi_source(&db, src_id, "/ws", &src_path, "主会话", 2);
 
-    // 第一次分叉：新 `session_info` 挂在 `si0` 之后，覆盖旧名称。
+    // 第一次分叉：新 `session_info` 挂在 `a1` 下，覆盖旧名称。
     let first = fork_session_blocking(&db, "pi", src_id, None, None).unwrap();
     let first_meta = crate::history::reader::session_meta_by_id(&db, "pi", &first.target_session_id)
         .unwrap()
@@ -647,12 +1327,10 @@ fn pi_fork_appends_session_info_chained_to_leaf_and_overrides_source_name() {
     let first_lines = read_json_lines(Path::new(&first_meta.file_path));
     let first_info = first_lines.last().unwrap();
     assert_eq!(first_info["type"], "session_info");
-    assert_eq!(first_info["parentId"], "si0");
+    assert_eq!(first_info["parentId"], "a1");
     assert_eq!(first_info["name"], "主会话 (fork #1)");
-    let first_info_id = first_info["id"].as_str().unwrap().to_string();
-    assert_ne!(first_info_id, "si0");
 
-    // 对分支再分叉：孙分支的 `session_info` 挂在父分支的新 `session_info` 下。
+    // 对分支再分叉：孙分支的 `session_info` 同样写入新分支名。
     let second = fork_session_blocking(&db, "pi", &first.target_session_id, None, None).unwrap();
     let second_meta =
         crate::history::reader::session_meta_by_id(&db, "pi", &second.target_session_id)
@@ -661,113 +1339,7 @@ fn pi_fork_appends_session_info_chained_to_leaf_and_overrides_source_name() {
     let second_lines = read_json_lines(Path::new(&second_meta.file_path));
     let second_info = second_lines.last().unwrap();
     assert_eq!(second_info["type"], "session_info");
-    assert_eq!(second_info["parentId"], first_info_id);
     assert_eq!(second_info["name"], "主会话 (fork #1) (fork #1)");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pi_tree_pruning_survives_parent_cycles_interleaved_off_branch_and_leading_title() {
-    let dir = std::env::temp_dir().join(format!("ccgui-pi-edge-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    // 1. 环路保护：损坏的循环 parentId（a <-> b）绝不能死循环。
-    let cycle_path = dir.join("cycle.jsonl");
-    let cycle_lines = [
-        pi_header("cycle-src", "/ws", "2026-12-11T02:09:00.000Z"),
-        pi_user_line("a", Some("b"), "Q1", "2026-12-11T02:09:01.000Z"),
-        pi_assistant_line("b", "a", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),
-    ];
-    std::fs::write(&cycle_path, cycle_lines.join("\n") + "\n").unwrap();
-    let cycle_branch = pi_copy_prefix(&cycle_path, &new_bare_uuid(), usize::MAX).unwrap();
-    let cycle_out = read_json_lines(&cycle_branch);
-    assert_eq!(cycle_out.len(), 3);
-
-    // 2. 交错跨分支条目 + 前置 title 行：
-    //    title -> session -> u1 -> a1 -> u2 -> a2a -> bs_off(parentId=a1) -> a2b(parentId=a2a) -> u3
-    //    锚定 u2 时切点必须覆盖到 a2b，且导出时剔除 bs_off 并保留前置 title 行。
-    let inter_path = dir.join("interleaved.jsonl");
-    let title_line = serde_json::json!({ "type": "title", "title": "前置标题" }).to_string();
-    let bs_off = serde_json::json!({
-        "type": "branch_summary",
-        "id": "bs_off",
-        "parentId": "a1",
-        "fromId": "a2a",
-        "timestamp": "2026-12-11T02:09:04.500Z",
-        "summary": "off branch"
-    })
-    .to_string();
-    let inter_lines = [
-        title_line,                                                                       // 0
-        pi_header("inter-src", "/ws", "2026-12-11T02:09:00.000Z"),                        // 1
-        pi_user_line("u1", None, "Q1", "2026-12-11T02:09:01.000Z"),                       // 2
-        pi_assistant_line("a1", "u1", "A1", "2026-12-11T02:09:02.000Z", 1765000002000),   // 3
-        pi_user_line("u2", Some("a1"), "Q2", "2026-12-11T02:09:03.000Z"),                 // 4
-        pi_assistant_line("a2a", "u2", "A2-a", "2026-12-11T02:09:04.000Z", 1765000004000),// 5
-        bs_off,                                                                           // 6
-        pi_assistant_line("a2b", "a2a", "A2-b", "2026-12-11T02:09:05.000Z", 1765000005000),// 7
-        pi_user_line("u3", Some("bs_off"), "Q3", "2026-12-11T02:09:06.000Z"),             // 8
-    ];
-    std::fs::write(&inter_path, inter_lines.join("\n") + "\n").unwrap();
-    let frames = std::collections::HashSet::new();
-    let parsed = crate::history::parse_session_file("pi", &inter_path, &frames).unwrap();
-    let anchor = ForkAnchor {
-        user_text_sha256: text_sha256_hex("Q2"),
-        seq_hint: None,
-        tail_occurrence: None,
-    };
-    let cut = fork_keep_count_pi(&inter_path, &anchor, &parsed.messages, &frames).unwrap();
-    assert_eq!(cut, 8);
-    let out_branch = pi_copy_prefix(&inter_path, &new_bare_uuid(), cut).unwrap();
-    let out_lines = read_json_lines(&out_branch);
-    assert_eq!(out_lines[0]["type"], "title");
-    assert_eq!(out_lines[1]["type"], "session");
-    let kept_ids: Vec<&str> = out_lines[2..]
-        .iter()
-        .map(|v| v["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(kept_ids, ["u1", "a1", "u2", "a2a", "a2b"]);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pi_fork_handles_repeated_user_prompts_with_tail_occurrence_and_bad_lines() {
-    let dir = std::env::temp_dir().join(format!("ccgui-pi-dup-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("2026-12-11T02-09-00-000Z_dup.jsonl");
-    let lines = [
-        pi_header("dup", "/ws", "2026-12-11T02:09:00.000Z"),                               // 0
-        "{not valid json".to_string(),                                                     // 1 坏行容忍
-        String::new(),                                                                     // 2 空行不偏移行号
-        pi_user_line("u1", None, "继续", "2026-12-11T02:09:01.000Z"),                      // 3
-        pi_assistant_line("a1", "u1", "R1", "2026-12-11T02:09:02.000Z", 1765000002000),    // 4
-        pi_user_line("u2", Some("a1"), "继续", "2026-12-11T02:09:03.000Z"),                // 5
-        pi_assistant_line("a2", "u2", "R2", "2026-12-11T02:09:04.000Z", 1765000004000),    // 6
-        pi_user_line("u3", Some("a2"), "继续", "2026-12-11T02:09:05.000Z"),                // 7
-        pi_assistant_line("a3", "u3", "R3", "2026-12-11T02:09:06.000Z", 1765000006000),    // 8
-    ];
-    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-
-    let frames = std::collections::HashSet::new();
-    let parsed = crate::history::parse_session_file("pi", &path, &frames).unwrap();
-    // 选中间那条「继续」（tail_occurrence = 1），即使 seq_hint 漂移到最后一条附近也必须精准命中。
-    let anchor = ForkAnchor {
-        user_text_sha256: text_sha256_hex("继续"),
-        seq_hint: Some(99),
-        tail_occurrence: Some(1),
-    };
-    let cut = fork_keep_count_pi(&path, &anchor, &parsed.messages, &frames).unwrap();
-    assert_eq!(cut, 7);
-    let branch = pi_copy_prefix(&path, &new_bare_uuid(), cut).unwrap();
-    let msgs = crate::history::parse_session_file("pi", &branch, &frames)
-        .unwrap()
-        .messages;
-    assert_eq!(
-        msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
-        ["继续", "R1", "继续", "R2"]
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -778,13 +1350,11 @@ fn pi_fork_rejects_invalid_source_id_and_rolls_back_on_registration_failure() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
 
-    // 1. 非法源会话 id 在解析阶段即被拒绝（不触盘、不查库）。
-    for bad in ["../escape", "-flag", "foo.jsonl"] {
-        let err = resolve_fork_plan(&db, "pi", bad, None).unwrap_err();
+    for bad in ["../escape", "-flag", "has space"] {
+        let err = fork_session_blocking(&db, "pi", bad, None, None).unwrap_err();
         assert!(err.contains("会话 id 格式不合法"), "{bad}: {err}");
     }
 
-    // 2. 登记事务失败时必须删除已写出的分支文件并回滚 sessions / accepted_internal_frames。
     let src_id = "pi-rollback-src";
     let src_path = dir.join(format!("2026-12-11T02-09-00-000Z_{src_id}.jsonl"));
     let body = [
@@ -795,14 +1365,7 @@ fn pi_fork_rejects_invalid_source_id_and_rolls_back_on_registration_failure() {
     .join("\n")
         + "\n";
     std::fs::write(&src_path, &body).unwrap();
-    db.0.lock()
-        .execute(
-            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
-                 file_size, file_mtime_ms, title, preview, message_count)
-             VALUES('pi', ?1, '/ws', ?2, 0, 0, 'hello', '', 2)",
-            rusqlite::params![src_id, src_path.to_string_lossy().into_owned()],
-        )
-        .unwrap();
+    register_pi_source(&db, src_id, "/ws", &src_path, "hello", 2);
     db.record_accepted_internal_frame_hash("pi", src_id, &"b".repeat(64), "/ws")
         .unwrap();
     db.0.lock()
@@ -831,30 +1394,6 @@ fn pi_fork_rejects_invalid_source_id_and_rolls_back_on_registration_failure() {
         })
         .unwrap();
     assert_eq!(total_sessions, 1, "只应保留源会话行");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pi_fork_handles_header_only_session_and_sanitizes_multiline_session_info() {
-    let dir = std::env::temp_dir().join(format!("ccgui-pi-empty-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let src_path = dir.join("2026-12-11T02-09-00-000Z_empty.jsonl");
-    std::fs::write(&src_path, pi_header("empty", "/ws", "2026-12-11T02:09:00.000Z") + "\n").unwrap();
-
-    let target = new_bare_uuid();
-    let branch = pi_copy_prefix(&src_path, &target, usize::MAX).unwrap();
-    // 空白标题不写无效记录。
-    append_pi_session_info(&branch, "   \r\n  ").unwrap();
-    assert_eq!(read_json_lines(&branch).len(), 1);
-
-    // 多行标题会被折成单行，且空会话的 `session_info.parentId` 为 null。
-    append_pi_session_info(&branch, "第一行\r\n第二行\n第三行").unwrap();
-    let lines = read_json_lines(&branch);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[1]["type"], "session_info");
-    assert!(lines[1]["parentId"].is_null());
-    assert_eq!(lines[1]["name"], "第一行 第二行 第三行");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

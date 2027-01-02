@@ -165,8 +165,8 @@ describe("fork entry through the real row build", () => {
     expect(buttons).toHaveLength(2);
     for (const button of buttons) await act(async () => button.click());
     expect(forkSession.mock.calls.map(call => call[3])).toEqual([
-      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 1, tailOccurrence: 1 },
-      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 3, tailOccurrence: 0 },
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 1, tailOccurrence: 1, sameTextCount: 2 },
+      { userTextSha256: sha256Hex(conversation[0].text), seqHint: 3, tailOccurrence: 0, sameTextCount: 2 },
     ]);
   });
 
@@ -240,24 +240,49 @@ describe("fork entry through the real row build", () => {
 
   it("enables the fork entry for local Pi sessions and disables remote Pi sessions", async () => {
     const forkSession = spyOnFork();
+    const piMessages: Message[] = [
+      { seq: 1, role: "user", text: "继续", ts: null, entryId: "u1" },
+      { seq: 2, role: "assistant", text: "第一答", ts: null, entryId: "a1", contextEdited: true },
+      { seq: 3, role: "user", text: "继续 \n", ts: null, entryId: "u2" },
+      { seq: 4, role: "assistant", text: "第二答", ts: null, entryId: "a2", contextOmitted: true },
+    ];
     useChatStore.setState({
       active: { engine: "pi", sessionId: "pi-session-1", workspacePath: "/ws" },
       sessions: [
         { engine: "pi", sessionId: "pi-session-1", workspacePath: "/ws" } as never,
       ],
     });
-    await renderTimeline();
+    await renderTimeline(false, piMessages);
 
-    const fork = replyForkButton();
-    expect(fork.disabled).toBe(false);
-    expect(fork.getAttribute("aria-disabled")).toBeNull();
-    await act(async () => fork.click());
-    expect(forkSession).toHaveBeenCalledWith(
-      "pi",
-      "pi-session-1",
-      "/ws",
-      expect.objectContaining({ seqHint: 1 }),
+    expect(container.querySelector('[data-testid="context-edited-badge"]')?.textContent).toBe(
+      i18n.t("chat.contextEdited"),
     );
+    expect(container.querySelector('[data-testid="context-omitted-badge"]')?.textContent).toBe(
+      i18n.t("chat.contextOmitted"),
+    );
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    expect(forkSession).toHaveBeenNthCalledWith(1, "pi", "pi-session-1", "/ws", {
+      userTextSha256: sha256Hex("继续"),
+      seqHint: 1,
+      tailOccurrence: 1,
+      sameTextCount: 2,
+      userEntryId: "u1",
+      assistantEntryId: "a1",
+      assistantTextSha256: sha256Hex("第一答"),
+    });
+    expect(forkSession).toHaveBeenNthCalledWith(2, "pi", "pi-session-1", "/ws", {
+      userTextSha256: sha256Hex("继续"),
+      seqHint: 3,
+      tailOccurrence: 0,
+      sameTextCount: 2,
+      userEntryId: "u2",
+      assistantEntryId: "a2",
+      assistantTextSha256: sha256Hex("第二答"),
+    });
 
     forkSession.mockClear();
     await act(async () => {
@@ -267,10 +292,10 @@ describe("fork entry through the real row build", () => {
         ],
       });
     });
-    const remoteFork = replyForkButton();
-    expect(remoteFork.getAttribute("aria-disabled")).toBe("true");
-    expect(remoteFork.getAttribute("title")).toBe(i18n.t("chat.forkUnavailableRemote"));
-    await act(async () => remoteFork.click());
+    const remoteButtons = container.querySelectorAll<HTMLButtonElement>(".message-fork-btn");
+    expect(remoteButtons[0].getAttribute("aria-disabled")).toBe("true");
+    expect(remoteButtons[0].getAttribute("title")).toBe(i18n.t("chat.forkUnavailableRemote"));
+    await act(async () => remoteButtons[0].click());
     expect(forkSession).not.toHaveBeenCalled();
   });
 

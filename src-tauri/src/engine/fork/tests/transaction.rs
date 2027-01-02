@@ -190,6 +190,7 @@ fn resolve_fork_plan_carries_the_source_workspace_and_honest_tip_flag() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        ..Default::default()
     };
 
     // tip 分叉：整份文件都搬，工作区必须来自**源会话行**而不是调用方当前所在

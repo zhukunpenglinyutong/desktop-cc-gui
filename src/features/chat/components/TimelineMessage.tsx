@@ -27,7 +27,7 @@ import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { useTimelineVisible } from "./timeline-visibility";
-import type { ForkAnchorTarget } from "./timeline-fork-anchors";
+import { normalizeForkAnchorText, type ForkAnchorTarget } from "./timeline-fork-anchors";
 
 const LazyMarkdown = lazy(() => import("./Markdown"));
 
@@ -326,6 +326,31 @@ function AgentBadge({
   );
 }
 
+/** Pi `context_edit` 视觉标识：明确告知用户某条消息已移出模型上下文或经过编辑。 */
+function ContextEditBadge({
+  omitted,
+  edited,
+  align = "start",
+}: {
+  omitted?: boolean;
+  edited?: boolean;
+  align?: "start" | "end";
+}) {
+  const { t } = useTranslation();
+  if (!omitted && !edited) return null;
+  return (
+    <span
+      data-testid={omitted ? "context-omitted-badge" : "context-edited-badge"}
+      className={cx(
+        "mb-1 inline-flex w-fit items-center rounded-full border border-border-default bg-background-secondary-default px-2 py-0.5 text-caption-1-medium text-text-tertiary",
+        align === "end" && "self-end",
+      )}
+    >
+      {omitted ? t("chat.contextOmitted") : t("chat.contextEdited")}
+    </span>
+  );
+}
+
 /** User bubble. The agent block sendPrompt appended stays in history (the
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
@@ -362,7 +387,13 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
           botId={stripped.botId}
         />
       )}
-      <div className="flex w-fit min-w-0 max-w-[72%] flex-col rounded-xl bg-bubble-user px-3.5 py-2.5 text-left text-body-regular whitespace-pre-wrap [overflow-wrap:anywhere] text-text-white max-md:max-w-[85%]">
+      <ContextEditBadge omitted={message.contextOmitted} edited={message.contextEdited} align="end" />
+      <div
+        className={cx(
+          "flex w-fit min-w-0 max-w-[72%] flex-col rounded-xl bg-bubble-user px-3.5 py-2.5 text-left text-body-regular whitespace-pre-wrap [overflow-wrap:anywhere] text-text-white max-md:max-w-[85%]",
+          message.contextOmitted && "opacity-60 line-through",
+        )}
+      >
         <CollapsibleMessage>
           {message.images && message.images.length > 0 && (
             <MessageImages images={message.images} />
@@ -404,13 +435,25 @@ function useForkRequest() {
   const scoped = useScopedSession();
   const forkSession = useChatStore((s) => s.forkSession);
   const requestFork = useCallback(
-    (anchorText: string, seqHint: number, tailOccurrence: number) => {
+    (
+      target: ForkAnchorTarget,
+      reply: { entryId?: string; text: string },
+    ) => {
       if (!scoped?.sessionId) return;
+      const normalized = normalizeForkAnchorText(target.text);
       void forkSession(scoped.engine, scoped.sessionId, scoped.workspacePath, {
-        userTextSha256: sha256Hex(anchorText),
-        seqHint,
+        userTextSha256: sha256Hex(normalized),
+        seqHint: target.seq,
         // 从尾部数的同文本序号：后端据此精确定位，不吃 seq 漂移。
-        tailOccurrence,
+        tailOccurrence: target.tail,
+        ...(target.sameTextCount && target.sameTextCount > 1
+          ? { sameTextCount: target.sameTextCount }
+          : {}),
+        ...(target.userEntryId ? { userEntryId: target.userEntryId } : {}),
+        ...(reply.entryId ? { assistantEntryId: reply.entryId } : {}),
+        ...(scoped.engine === "pi" && reply.text
+          ? { assistantTextSha256: sha256Hex(reply.text) }
+          : {}),
       });
     },
     [forkSession, scoped?.engine, scoped?.sessionId, scoped?.workspacePath],
@@ -474,13 +517,18 @@ export const MessageRow = memo(function MessageRow({
       })
     : null;
   const onFork = () =>
-    forkTarget && forkTarget.text.trim() && requestFork(forkTarget.text, forkTarget.seq, forkTarget.tail);
+    forkTarget &&
+    forkTarget.text.trim() &&
+    requestFork(forkTarget, { entryId: message.entryId, text: message.text });
   if (message.role === "user") {
     return <UserMessageRow message={message} workspacePath={workspacePath} />;
   }
   return (
     <div className="group flex flex-col text-left">
-      <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
+      <ContextEditBadge omitted={message.contextOmitted} edited={message.contextEdited} />
+      <div className={cx(message.contextOmitted && "opacity-60 line-through")}>
+        <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
+      </div>
       {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
