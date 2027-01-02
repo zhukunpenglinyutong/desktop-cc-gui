@@ -112,6 +112,9 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime identity shared by copies of a local prompt. Its source and
+   * computer-use permission stay in the sending client's weak collections. */
+  localPrompt?: { readonly requestId: string };
   /** Runtime-only grouping for output received without a local prompt.
    *  Retained when history loading renumbers a live row. */
   observedTurn?: number;

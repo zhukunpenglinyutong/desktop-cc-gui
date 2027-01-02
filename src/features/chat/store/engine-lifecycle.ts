@@ -17,7 +17,7 @@ import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 interface RunLifecycle {
   turnId: string;
   /** Exact local input before bot blocks, scoped to this resume attempt. */
-  codexInput?: { row: Message; text: string; images: string[] };
+  codexInput?: { row: Message; text: string; images: string[]; source?: import("./stream").QueuedMessage["source"] };
   engine: string;
   /** Esc follows the local launch even after the catalog removes its tab and state. */
   computerUse?: boolean;

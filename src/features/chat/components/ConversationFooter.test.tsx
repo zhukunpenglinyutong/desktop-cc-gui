@@ -13,8 +13,7 @@ import {
 } from "../auto-compact-context";
 import { ConversationFooter } from "./ConversationFooter";
 
-vi.mock("@/lib/ipc", () => ({ ipc: conversationIpc() }));// The footer's heavy children are irrelevant here; only its compaction
-// orchestration and the props handed to StatusBar are under test.
+vi.mock("@/lib/ipc", () => ({ ipc: conversationIpc() }));
 const statusBarProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({
   Composer: () => null,
@@ -22,9 +21,6 @@ vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({
     statusBarProps.current = props;
     return null;
   },
-}));
-vi.mock("@/components/application/ai-chat/message-queue", () => ({
-  MessageQueue: () => null,
 }));
 vi.mock("@/features/plugins/boundary/composer-slot-extras", () => ({
   ComposerSlotExtras: () => null,
@@ -121,6 +117,90 @@ afterEach(async () => {
   container.remove();
   useChatStore.setState({ compactContext: originalCompactContext });
   vi.restoreAllMocks();
+});
+
+describe("ConversationFooter 同一会话在不同工作区的队列", () => {
+  const other = { ...TAB_A, workspacePath: "/tmp/other" };
+  const current = () => useChatStore.getState().bySession[KEY_A];
+
+  beforeEach(() => {
+    setAutoCompactEnabled(KEY_A, false);
+    useChatStore.setState({ openTabs: [TAB_A, other], active: other });
+    const { queueMessage } = useChatStore.getState();
+    queueMessage("甲的消息", ["a.png"], undefined, TAB_A);
+    queueMessage("乙的消息", ["b.png"], undefined, other);
+  });
+
+  async function renderPanes() {
+    const send = vi.fn();
+    const remove = vi.fn();
+    function Pane({ tab }: { tab: typeof TAB_A }) {
+      const queue = useChatStore(state => state.bySession[KEY_A].queue);
+      return (
+        <section>
+          <ConversationFooter
+            {...footerProps()} active={tab} queue={queue}
+            onSendQueuedNow={id => send(tab, id)}
+            onRemoveQueued={id => remove(tab, id)}
+          />
+        </section>
+      );
+    }
+    await act(async () => root.render(<><Pane tab={TAB_A} /><Pane tab={other} /></>));
+    const [a, b] = container.querySelectorAll("section");
+    return { a, b, send, remove };
+  }
+
+  function button(pane: HTMLElement, label: string) {
+    return [...pane.querySelectorAll("button")].find(node =>
+      node.getAttribute("aria-label") === label || node.textContent === label,
+    )!;
+  }
+
+  it("在未获得焦点的窗格编辑并保存时保留图片和来源，两个窗格只能操作各自的消息", async () => {
+    const [first, second] = current().queue;
+    const { a, b, send, remove } = await renderPanes();
+    expect(a.textContent).toContain(first.text);
+    expect(b.textContent).toContain(second.text);
+    expect.soft(a.textContent).not.toContain(second.text);
+    expect.soft(b.textContent).not.toContain(first.text);
+    await act(async () => button(a, i18n.t("chat.queueEdit")).click());
+    const editor = a.querySelector("textarea")!;
+    expect.soft(editor.value).toBe(first.text);
+    expect.soft(b.querySelector("textarea")).toBeNull();
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setValue.call(editor, "甲的新正文");
+      editor.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    });
+    await act(async () => button(a, i18n.t("common.save")).click());
+    expect.soft(current().queue).toEqual([{ ...first, text: "甲的新正文" }, second]);
+    await act(async () => button(a, i18n.t("chat.queueSendNow")).click());
+    await act(async () => button(b, i18n.t("chat.queueRemove")).click());
+    expect(send).toHaveBeenCalledExactlyOnceWith(TAB_A, first.id);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(other, second.id);
+  });
+
+  it("分别恢复和移除两个工作区的失败消息，焦点切换不改变图片归属", async () => {
+    const [first, second] = current().queue;
+    useChatStore.setState(state => ({
+      bySession: { ...state.bySession, [KEY_A]: { ...current(), queue: [], failedQueue: [first, second] } },
+    }));
+    const { a, b } = await renderPanes();
+    expect(a.textContent).toContain(first.text);
+    expect(b.textContent).toContain(second.text);
+    expect.soft(a.textContent).not.toContain(second.text);
+    expect.soft(b.textContent).not.toContain(first.text);
+    await act(async () => button(a, i18n.t("chat.queueRestore")).click());
+    expect(current().queue).toEqual([{ ...first, manualOnly: true }]);
+    expect(current().failedQueue).toEqual([second]);
+    expect.soft(b.textContent).not.toContain(first.text);
+    await act(async () => useChatStore.setState({ active: TAB_A }));
+    await act(async () => button(b, i18n.t("chat.queueRemove")).click());
+    expect(current().failedQueue).toEqual([]);
+    expect(current().queue).toEqual([{ ...first, manualOnly: true }]);
+    expect(b.textContent).not.toContain(second.text);
+  });
 });
 
 describe("ConversationFooter 自动压缩续接", () => {

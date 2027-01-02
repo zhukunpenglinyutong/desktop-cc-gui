@@ -1,3 +1,4 @@
+import type { ActiveSession } from "./persistence";
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
@@ -13,9 +14,16 @@ export { sameToolValue, type ToolMessageInput } from "./tool-patches";
  */
 
 export interface QueuedMessage {
+  source?: { engine: string; workspacePath: string; permission: string; provider?: string | null; revision?: string | null };
+  manualOnly?: boolean;
+  blocked?: boolean;
   id: string;
   text: string;
+  /** An unsaved edit holds its place when the previous reply ends. */
+  editText?: string;
+  waitingForEdit?: boolean;
   images: string[];
+  convertToText?: boolean;
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
@@ -72,6 +80,8 @@ export interface SessionState {
    *  start a turn with it even when it is the only name a session has left
    *  (see resolveLaunchModel, #1554). */
   reportedModel?: string | null;
+  /** Keep the selections with a pending first turn or its restored composer. */
+  closedDraft?: Omit<ActiveSession, "engine" | "sessionId" | "workspacePath">;
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
@@ -119,6 +129,9 @@ export interface SessionState {
     | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
+  failedQueue?: QueuedMessage[];
+  retryComposer?: boolean;
+  recoveredInput?: Pick<QueuedMessage, "source" | "text" | "images" | "computerUse">;
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;
@@ -353,6 +366,12 @@ export function trackUnackedSend(key: string, runId: string): () => void {
   return () => {
     unackedSends.delete(entry);
   };
+}
+
+export function preparingRun(key: string) {
+  for (const send of unackedSends) {
+    if (send.key === key && !runRouting.has(send.runId) && !settledRuns.has(send.runId)) return send.runId;
+  }
 }
 
 /** True while a send to this session still waits for its acknowledgment. */

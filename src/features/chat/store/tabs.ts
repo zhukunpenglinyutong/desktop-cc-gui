@@ -241,12 +241,14 @@ function createCacheTrimmer({ get, set }: TabDeps, closedTabCache: string[]) {
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
         );
+        const closedDraft = hasUnsentInput(s, cached) ? current.closedDraft : undefined;
         if (cards.length || hasUnsentInput(s, cached)) {
           bySession[cached] = {
             ...EMPTY_SESSION, messages: cards, historyEvicted: true,
-            historySource: current.historySource,
+            historySource: current.historySource, closedDraft,
             settledRunIds: current.settledRunIds,
-            queue: current.queue, interrupted: current.interrupted,
+            queue: current.queue, failedQueue: current.failedQueue, interrupted: current.interrupted,
+            recoveredInput: current.recoveredInput, retryComposer: current.retryComposer,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
             activeProvider: current.activeProvider, providerChoice: current.providerChoice,
@@ -341,6 +343,16 @@ function createClosedTabCache(deps: TabDeps) {
   return { rememberClosedTab, onClosedTabChange, forgetClosedTab, forgetClosedTabs };
 }
 
+function pendingSelection(state: ChatStore, engine: string, workspacePath: string) {
+  if (engine !== "codex") return;
+  const key = sessionKey(engine, null, workspacePath);
+  const pending = state.bySession[key];
+  if (pending?.streaming || pending?.queue.length || pending?.failedQueue?.length ||
+      state.drafts[key] || !isEmptyAttachments(state.composerAttachments[key])) {
+    return pending?.closedDraft;
+  }
+}
+
 function openPendingTab(
   s: ChatStore,
   workspacePath: string,
@@ -356,6 +368,7 @@ function openPendingTab(
   const tab: ActiveSession = existing ?? {
     engine,
     sessionId: null,
+    ...pendingSelection(s, engine, workspacePath),
     workspacePath,
   };
   const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
@@ -583,6 +596,24 @@ function createSetEngineAction(
       !before.bySession[
         sessionKey(beforeActive.engine, null, beforeActive.workspacePath)
       ]?.streaming;
+    if (retargets && beforeActive) {
+      const workspace = beforeActive.workspacePath;
+      const source = sessionKey(beforeActive.engine, null, workspace);
+      const target = sessionKey(engine, null, workspace);
+      const original = before.bySession[source];
+      if (original?.failedQueue?.length || before.bySession[target]?.failedQueue?.length ||
+          original?.queue.length || before.bySession[target]?.queue.length ||
+          before.bySession[target]?.streaming || before.drafts[target] ||
+          !isEmptyAttachments(before.composerAttachments[target])) {
+        if (original?.queue.length) {
+          set({ bySession: { ...before.bySession, [source]: {
+            ...original, interrupted: true, queue: original.queue.map(item => ({ ...item, manualOnly: true })),
+          } } });
+        }
+        before.startNewChat(workspace, engine);
+        return;
+      }
+    }
     set((s) => retargetPendingTab(s, engine));
     if (retargets) {
       const nextActive = get().active;
@@ -625,7 +656,19 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    set({ openTabs });
+    const key = sessionKey(engine, sessionId, workspacePath);
+    const current = s.bySession[key] ?? EMPTY_SESSION;
+    const queue = current.queue.map(item =>
+      !item.source || item.source.workspacePath === workspacePath ? { ...item, manualOnly: true } : item,
+    );
+    const { engine: _engine, sessionId: _session, workspacePath: _workspace, ...selection } = s.openTabs[idx];
+    const closedDraft = engine === "codex" && !sessionId &&
+      (current.streaming || current.queue.length || current.failedQueue?.length ||
+        s.drafts[key] || !isEmptyAttachments(s.composerAttachments[key]))
+      ? selection : undefined;
+    set({ openTabs, ...((queue.length || closedDraft || current.closedDraft) && {
+      bySession: { ...s.bySession, [key]: { ...current, queue, closedDraft } },
+    }) });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。

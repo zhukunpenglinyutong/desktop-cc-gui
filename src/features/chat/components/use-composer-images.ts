@@ -61,7 +61,7 @@ function withImages(
   return { ...current, images: [...images], error: null };
 }
 
-export function useAttachmentKey(sessionKey: string) {
+export function useAttachmentKey(sessionKey: string, workspacePath?: string) {
   /** Move-log position read in the same render as `sessionKey`: the pair says
    *  "this key, as of this move". Uploads replay only later moves. Reading
    *  the position at call time instead would skip a move made between the
@@ -75,12 +75,14 @@ export function useAttachmentKey(sessionKey: string) {
   return useCallback(() => {
     const state = useChatStore.getState();
     const key = resolveAttachmentKey(state.composerAttachmentMoves, sessionKey, keySeq);
-    return key !== null && !state.archivedSessionKeys[key] ? key : null;
-  }, [sessionKey, keySeq]);
+    if (key === null || state.archivedSessionKeys[key]) return null;
+    const source = state.bySession[key]?.recoveredInput?.source;
+    return source && workspacePath !== undefined && source.workspacePath !== workspacePath ? null : key;
+  }, [sessionKey, keySeq, workspacePath]);
 }
 
-function useAttachmentTarget(sessionKey: string) {
-  const target = useAttachmentKey(sessionKey);
+function useAttachmentTarget(sessionKey: string, workspacePath?: string) {
+  const target = useAttachmentKey(sessionKey, workspacePath);
   const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
   const update = useCallback(
     (fn: (current: ComposerAttachments) => ComposerAttachments) => {
@@ -239,11 +241,11 @@ function useImageImport({ target, update, loadPreview }: ImageSource) {
   );
 }
 
-export function useComposerImages(sessionKey: string): ComposerImages {
+export function useComposerImages(sessionKey: string, workspacePath?: string): ComposerImages {
   const attachments = useChatStore(
     (s) => s.composerAttachments[sessionKey] ?? EMPTY_ATTACHMENTS,
   );
-  const destination = useAttachmentTarget(sessionKey);
+  const destination = useAttachmentTarget(sessionKey, workspacePath);
   const { removeImage, clearImages, dismissImageError } = useAttachmentControls(destination.update);
   const loadPreview = useAttachmentPreview(destination.update);
   const pasteImages = useImagePaste({ ...destination, loadPreview });

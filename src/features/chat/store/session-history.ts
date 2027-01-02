@@ -34,28 +34,12 @@ import type { SessionDeps } from "./sessions";
 import { markTranscriptRows } from "./subagent-status-rows";
 import { windowsAgyWorkspace } from "./session-catalog";
 import type { SubagentStatusRefresh } from "./subagent-status-refresh";
+import { appendAfterHistory, pendingControl } from "./message-order";
 
 export function omitKey(rec: Record<string, boolean>, key: string) {
   const next = { ...rec };
   delete next[key];
   return next;
-}
-
-function pendingControl(row: Message): boolean {
-  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
-}
-
-/** Keep the original callback identity even when history occupies its seq. */
-function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
-  if (!rows.length) return history;
-  let seq = history.at(-1)?.seq ?? 0;
-  return [...history, ...rows.map((row) => {
-    seq = Math.max(seq + 1, row.seq);
-    if (seq === row.seq) return row;
-    return pendingControl(row)
-      ? { ...row, seq, actionSeq: row.actionSeq ?? row.seq }
-      : { ...row, seq };
-  })];
 }
 
 function matchesTranscriptRow(saved: Message, incoming: Message): boolean {

@@ -266,7 +266,16 @@ function deferEvent(
     return true;
   }
   const stopping = interruptingRunTerminals.get(event.runId);
+  if (stopping && event.kind === "turn_resumed" && stopping.length) {
+    const last = stopping[stopping.length - 1];
+    if (event.seq > last.seq && last.kind === "done") stopping.length = 0;
+    return true;
+  }
   if (stopping && (event.kind === "done" || event.kind === "error")) {
+    if (uncertainOpenCodeResult(event)) {
+      const owner = runRouting.get(event.runId);
+      if (owner) onWarn(event, owner, deps);
+    }
     stopping.push(event);
     return true;
   }

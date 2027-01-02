@@ -176,7 +176,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  const { drainQueue, markUnseenIfBackground, onQueueSelection, ...messagingActions } =
     createMessagingActions({
       set,
       get,
@@ -207,6 +207,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     stampActiveTab,
   });
   const composerActions = createComposerActions({ set });
+  eventTeardowns.push(api.subscribe(onQueueSelection));
 
   return {
     ...initialChatState(set),

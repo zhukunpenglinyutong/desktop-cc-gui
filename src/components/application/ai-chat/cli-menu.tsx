@@ -168,17 +168,15 @@ function CliMenuTrigger({
   ompServiceTier: OmpServiceTier;
   codexServiceTier: OmpServiceTier;
   modelId: string;
-  /** While open, lock the trigger's min-width so model picks don't shrink it
-   *  and nudge the top-end popover. */
+  /** Preserve the open menu anchor when the selected model changes. */
   isOpen: boolean;
 }) {
   const { t } = useTranslation();
   const showFast =
     (engine === "omp" && supportsOmpFastMode(modelId) && ompServiceTier === "priority") ||
     (engine === "codex" && codexServiceTier === "priority");
-  // Snapshot width on open; clear on close. Shorter model labels then can't
-  // shrink the trigger mid-session and slide the popover.
-  const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
+  // Reserve the open trigger's width while allowing a split pane to shrink.
+  const triggerWidth = useLockedMinWidth(isOpen, triggerRef);
   const hasEffort = supportsEffort(engine);
   const selectionLabel = `${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}`;
   return (
@@ -186,8 +184,8 @@ function CliMenuTrigger({
       <AriaButton
         ref={triggerRef}
         aria-label={selectionLabel}
-        style={lockedMinWidth ? { minWidth: lockedMinWidth } : undefined}
-        className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        style={triggerWidth ? { flexBasis: triggerWidth } : undefined}
+        className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring @max-[170px]/toolbar:justify-center @max-[170px]/toolbar:px-1"
       >
         <EngineIcon engine={engine} size={16} className="shrink-0 text-foreground-icon-secondary" />
         <span className="flex min-w-0 items-center gap-1 overflow-hidden text-body-2-medium whitespace-nowrap text-text-secondary transition-colors duration-150 ease group-hover:text-text-primary @max-[220px]/toolbar:hidden">

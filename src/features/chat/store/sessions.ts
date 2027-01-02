@@ -81,7 +81,7 @@ function subscribeSessionEvents(
       listenComputerUseEscape(() => {
         // Esc stops all local computer-use runs and no unrelated chat.
         for (const id of computerUseRuns(get())) {
-          if (stoppingRuns.has(id) || interruptingRunTerminals.has(id)) continue;
+          if (stoppingRuns.has(id)) continue;
           void get().interrupt(null, id).catch((error) => {
             set({ actionError: errorText(error) });
           });

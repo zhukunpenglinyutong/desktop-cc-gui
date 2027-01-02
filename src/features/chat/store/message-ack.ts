@@ -260,8 +260,7 @@ export function acceptLaunch(
     result.sessionId && !tab.sessionId
       ? sessionKey(engine, result.sessionId, tab.workspacePath)
       : key);
-  if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-    return retireCancelledRun(turn, result.runId, liveKey);
-  }
-  return pendingSends.get(key) === pendingSend;
+  if (pendingSend.cancelled) return retireCancelledRun(turn, result.runId, liveKey);
+  // A failed stop pauses the queue. The live run still owns its route until it ends.
+  return !get().bySession[liveKey]?.interrupted && pendingSends.get(key) === pendingSend;
 }
