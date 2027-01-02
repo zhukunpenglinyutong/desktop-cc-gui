@@ -31,7 +31,7 @@
 | 系统 | 选择安装包 |
 | --- | --- |
 | macOS | Apple 芯片选 `_aarch64.dmg`，Intel 芯片选 `_x86_64.dmg` |
-| Windows x64 | `-setup.exe` 安装程序 |
+| Windows | x64 选 `_x64-setup.exe`，Arm64 选 `_arm64-setup.exe` |
 | Linux x86_64 | `.AppImage` 或 `.rpm`（需要 rpm 4.14 及以上） |
 
 1. **连接引擎。** 安装一个[支持的 CLI](#支持的引擎)，按它的说明登录，或在 **设置 → CLI 管理** 中配置可用的供应商渠道。

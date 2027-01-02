@@ -10,15 +10,39 @@ test("Linux release installs the GBM development library before linking", () => 
   assert.match(linuxJob, /sudo apt-get install[^\n]*\blibgbm-dev\b/);
 });
 
-test("the Windows release verifies the installer and bundled executables before upload when signing is configured", () => {
-  const job = read(".github/workflows/release.yml").split("  build_windows:")[1];
+test("every release requires both Windows builds and collects their artifacts separately", () => {
+  const [build, publish] = read(".github/workflows/release.yml").split("  build_windows:")[1].split("\n  release:");
+  assert.doesNotMatch(build, /^\s*continue-on-error:/m);
+  assert.match(build, /platform: windows-latest\s+arch: x64/);
+  assert.match(build, /platform: windows-11-arm\s+arch: arm64/);
+  assert.match(build, /name: windows-\$\{\{ matrix\.arch \}\}/);
+  assert.match(publish, /needs:[\s\S]*?- build_windows\s+steps:/);
+  for (const arch of ["x64", "arm64"]) {
+    assert.match(publish, new RegExp(`name: windows-${arch}\\s+path: windows-artifacts/${arch}`));
+  }
+  assert.doesNotMatch(publish, /pattern: windows-|\*-setup\.exe/);
+  assert.match(publish, /apt-get install -y minisign/);
+  assert.match(publish, /platforms\.update\(windows_platforms\(/);
+  assert.match(publish, /ASSETS=\(windows-artifacts\/x64\/\* windows-artifacts\/arm64\/\*\)/);
+});
+
+test("both Windows installers must contain native binaries and verify all executables when signing is configured", () => {
+  const job = read(".github/workflows/release.yml").split("  build_windows:")[1].split("\n  release:")[0];
+  const inspect = job.indexOf("- name: Inspect Windows installer");
   const verify = job.indexOf("- name: Verify Authenticode signatures");
   const upload = job.indexOf("- name: Upload Windows installer");
-  assert.ok(verify > job.indexOf("- name: Build Windows installer") && upload > verify);
+  assert.ok(inspect > job.indexOf("- name: Build Windows installer") && verify > inspect && upload > verify);
+  const contents = job.slice(inspect, verify);
+  assert.doesNotMatch(contents, /^\s*if:/m);
+  assert.match(contents, /Missing or empty updater signature/);
+  assert.match(contents, /7z x/);
+  assert.match(contents, /ccgui-next\.exe/);
+  assert.match(contents, /ccgui-computer-use\.exe/);
+  assert.match(contents, /CoffHeader\.Machine/);
+  assert.match(contents, /matrix\.arch/);
+  assert.match(job, /::warning::No Authenticode provider configured/);
   const step = job.slice(verify, upload);
   assert.match(step, /^\s*if: steps\.winsign\.outputs\.mode != 'none'$/m);
-  assert.match(step, /ccgui-next\.exe/);
-  assert.match(step, /ccgui-computer-use\.exe/);
   assert.match(step, /\$files = @\(\$installers\)/);
   assert.match(step, /\$files \+= \$inner/);
   assert.match(step, /Get-AuthenticodeSignature .*\.Status -ne 'Valid'/);

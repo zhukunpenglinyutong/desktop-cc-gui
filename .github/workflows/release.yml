@@ -401,10 +401,19 @@ jobs:
           if-no-files-found: error
 
   build_windows:
-    name: windows (x64)
-    runs-on: windows-latest
+    name: windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.platform }}
     environment: release
     needs: preflight
+    # Both builds are required: installed clients only read the latest manifest.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            arch: x64
+          - platform: windows-11-arm
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -425,7 +434,7 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
           cache-bin: false
-          shared-key: v1-win-x64-rust
+          shared-key: v1-win-${{ matrix.arch }}-rust
           cache-on-failure: true
 
       - name: Install dependencies
@@ -443,8 +452,8 @@ jobs:
       # as untrusted, so with a provider configured (Azure Trusted Signing or
       # a certificate — see scripts/windows-sign.ps1 for the secrets/vars)
       # tauri signs the exe, every extra binary, the installer and the
-      # uninstaller through that script. A build without a provider is useful
-      # for diagnostics, but must pass the same signature checks before upload.
+      # uninstaller through that script. Without a provider, warn explicitly.
+      # The updater's separate Minisign verification is always mandatory.
       - name: Configure Windows code signing
         id: winsign
         shell: pwsh
@@ -459,7 +468,7 @@ jobs:
           if ($env:AZURE_SIGNING_ENDPOINT) { $mode = 'azure' }
           "mode=$mode" >> $env:GITHUB_OUTPUT
           if ($mode -eq 'none') {
-            Write-Output "::warning::No Authenticode provider configured. Unsigned builds cannot be published (see scripts/windows-sign.ps1)"
+            Write-Output "::warning::No Authenticode provider configured. The ${{ matrix.arch }} installer will ship without a Windows publisher signature (see scripts/windows-sign.ps1)."
             exit 0
           }
           if ($mode -eq 'pfx') {
@@ -515,31 +524,46 @@ jobs:
           pnpm exec tauri build --config src-tauri/tauri.windows.conf.json @signConfig --bundles nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Check what ships, not target/release: the bundler restores the
-      # unpatched (unsigned) main binary there after packaging. Unpack the
-      # installer with 7-Zip (preinstalled, reads NSIS) and require a valid
-      # signature on the installer and on every exe inside it — which also
-      # proves the computer-use helper made it into the package.
+      # The NSIS wrapper is x86 even on Arm. Inspect the binaries it will
+      # install, not the wrapper or the restored files in target/release.
+      - name: Inspect Windows installer
+        shell: pwsh
+        env:
+          INSTALLER_ARCH: ${{ matrix.arch }}
+        run: |
+          $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe -File)
+          if ($installers.Count -ne 1) { throw "Expected one NSIS installer, found $($installers.Count)" }
+          $installer = $installers[0]
+          $signature = $installer.FullName + '.sig'
+          if (-not (Test-Path -LiteralPath $signature -PathType Leaf) -or
+              [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($signature))) {
+            throw "Missing or empty updater signature for $($installer.Name)"
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'nsis-contents'
+          7z x -y "-o$out" $installer.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip could not unpack $($installer.Name)" }
+          $expected = @{ x64 = 'Amd64'; arm64 = 'Arm64' }[$env:INSTALLER_ARCH]
+          foreach ($required in @('ccgui-next.exe', 'ccgui-computer-use.exe')) {
+            $binary = Join-Path $out $required
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing $required in $($installer.Name)" }
+            $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($binary))
+            try {
+              $machine = $pe.PEHeaders.CoffHeader.Machine.ToString()
+              if ($machine -ne $expected) { throw "$required is $machine, expected $expected" }
+            } finally {
+              $pe.Dispose()
+            }
+          }
+
       - name: Verify Authenticode signatures
         if: steps.winsign.outputs.mode != 'none'
         shell: pwsh
         run: |
-          $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe)
-          if ($installers.Count -eq 0) { Write-Output "::error::no NSIS installer was built"; exit 1 }
+          $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe -File)
+          $out = Join-Path $env:RUNNER_TEMP 'nsis-contents'
+          $inner = @(Get-ChildItem -LiteralPath $out -Recurse -Force -File -Filter *.exe)
           $files = @($installers)
-          foreach ($installer in $installers) {
-            $out = Join-Path $env:RUNNER_TEMP ("unpacked-" + $installer.BaseName)
-            7z x -y "-o$out" $installer.FullName | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Output "::error::7-Zip could not unpack $($installer.Name)"; exit 1 }
-            $inner = @(Get-ChildItem -LiteralPath $out -Recurse -Filter *.exe)
-            foreach ($required in @('ccgui-next.exe', 'ccgui-computer-use.exe')) {
-              if (-not ($inner | Where-Object Name -eq $required)) {
-                Write-Output "::error::$($installer.Name) does not contain $required"
-                exit 1
-              }
-            }
-            $files += $inner
-          }
+          $files += $inner
           $unsigned = @($files | Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne 'Valid' })
           foreach ($file in $unsigned) { Write-Output "::error::not validly signed: $($file.FullName)" }
           if ($unsigned.Count -gt 0) { exit 1 }
@@ -548,7 +572,7 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: windows-x64
+          name: windows-${{ matrix.arch }}
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/nsis/*.exe.sig
@@ -587,11 +611,23 @@ jobs:
           name: rpm-x86_64
           path: release-artifacts
 
-      - name: Download Windows installer
+      - name: Download Windows x64 installer
         uses: actions/download-artifact@v4
         with:
           name: windows-x64
-          path: release-artifacts
+          path: windows-artifacts/x64
+
+      - name: Download Windows Arm64 installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64
+          path: windows-artifacts/arm64
+
+      - name: Set up Windows updater signature verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          python3 -B -m unittest discover -s tests -p test_windows_release.py -v
 
       # latest.json schema is the Tauri v2 updater manifest — the same shape
       # the 0.9.x clients already poll, keyed by platform triple.
@@ -660,6 +696,7 @@ jobs:
           import json
           from datetime import datetime, timezone
           from pathlib import Path
+          from scripts.windows_release import windows_platforms
 
           notes = Path("release-artifacts/release-notes.md").read_text().strip()
           artifacts_dir = Path("release-artifacts")
@@ -704,15 +741,11 @@ jobs:
                 "signature": sig_path.read_text().strip(),
               }
 
-          nsis_exes = [f for f in artifacts_dir.rglob("*-setup.exe") if not f.name.endswith(".sig")]
-          for nsis_exe in nsis_exes:
-            sig_path = Path(str(nsis_exe) + ".sig")
-            if sig_path.exists():
-              platforms["windows-x86_64"] = {
-                "url": f"https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases/download/v${VERSION}/{asset_name(nsis_exe.name)}",
-                "signature": sig_path.read_text().strip(),
-              }
-              break
+          config = json.loads(Path("src-tauri/tauri.conf.json").read_text())
+          platforms.update(windows_platforms(
+            Path("windows-artifacts"), config["productName"], "${VERSION}", config["plugins"]["updater"]["pubkey"],
+            "https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases/download/v${VERSION}",
+          ))
 
           payload = {
             "version": "${VERSION}",
@@ -738,7 +771,8 @@ jobs:
           PY
           )
 
-          ASSETS=()
+          # windows_platforms required exactly one verified pair in each directory.
+          ASSETS=(windows-artifacts/x64/* windows-artifacts/arm64/*)
           for pattern in \
             "release-artifacts/ccgui_${VERSION}_aarch64.dmg" \
             "release-artifacts/ccgui_${VERSION}_x86_64.dmg" \
@@ -750,8 +784,6 @@ jobs:
             "release-artifacts/*.AppImage.sig" \
             "release-artifacts/*.rpm" \
             "release-artifacts/*.rpm.sig" \
-            "release-artifacts/*-setup.exe" \
-            "release-artifacts/*-setup.exe.sig" \
             "release-artifacts/latest.json"
           do
             for f in $pattern; do
