@@ -235,8 +235,8 @@ export const conversationCommands = {
       expectedFilePath,
       ...(isWeb && { ...options, chunked: true, windowed: true }),
     }, signal),
-  deleteSession: (engine: string, sessionId: string, expected?: { workspacePath: string; filePath: string }) =>
-    invoke<void>("delete_session", { engine, sessionId, expected }),
+  deleteSession: (engine: string, sessionId: string) =>
+    invoke<void>("delete_session", { engine, sessionId }),
   /** Remote (plugin-fed, e.g. WSL distro) session delete: no local db row
    *  exists, so the host rm's the validated remotePath over the same remote
    *  channel loadRemoteSessionPage reads through. The native id travels with

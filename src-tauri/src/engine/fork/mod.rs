@@ -239,10 +239,10 @@ const CODEX_FORK: ForkSupport = ForkSupport {
 /// Pi：明文 JSONL 会话日志，落在源会话同目录 `<UTC 时间戳>_<新id>.jsonl`。
 ///
 /// - 来源 id：Pi 的 `assertValidSessionId` 允许字母/数字起止的 `[A-Za-z0-9._-]`
-///   （支持原生 UUIDv7 及 `--session-id` 自定义 id），且不能以 `.jsonl` 结尾
-///   （Pi 会把 `.jsonl` 后缀当作文件路径解析）。
-/// - 切点与导出：见 `pi.rs`（按锚点子树界定切点，沿 `parentId` 导出活跃单链以
-///   兼容外部 `/tree` 与 `branch_summary`，并追加 `session_info` 写入分支标题）。
+///   （支持原生 UUIDv7 及 `--session-id` 自定义 id，含 `.jsonl` / `.JSONL` 后缀）；
+///   分支新 id 恒为裸 UUIDv4。
+/// - 切点与导出：见 `pi.rs`（基于单次受限内存快照完成头身份核对、回答定位、
+///   树完整性与工具配对校验、活跃链/书签/`context_edit` 导出，并追加 `session_info`）。
 const PI_FORK: ForkSupport = ForkSupport {
     engine: "pi",
     source_id_ok: pi_source_id_ok,
