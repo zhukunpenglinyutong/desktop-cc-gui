@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, BufReader};
 
 /// stdio 冷启动（npx 首次下载）比 HTTP 慢得多。
 const STDIO_TIMEOUT: Duration = Duration::from_secs(25);
+const STDIO_CLOSED: &str = "服务在握手完成前结束了通信";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 /// 单行协议消息上限：服务把日志或大对象写到 stdout 时不至于撑爆内存。
 /// 与引擎读 CLI stdout 用同一个上限（`engine::MAX_LINE_BYTES`）——合法的
@@ -306,7 +307,7 @@ async fn stdio_handshake(
 }
 
 async fn write_message(
-    stdin: &mut tokio::process::ChildStdin,
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
     message: &Value,
 ) -> Result<(), String> {
     let mut text = serde_json::to_string(message).map_err(|error| error.to_string())?;
@@ -315,11 +316,18 @@ async fn write_message(
     stdin
         .write_all(text.as_bytes())
         .await
-        .map_err(|error| format!("写入服务失败：{error}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|error| format!("写入服务失败：{error}"))
+        .map_err(write_error)?;
+    stdin.flush().await.map_err(write_error)
+}
+
+fn write_error(error: std::io::Error) -> String {
+    // A server that closes before initialization can surface as either a
+    // broken stdin pipe or EOF on stdout, depending on which side runs first.
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        STDIO_CLOSED.to_string()
+    } else {
+        format!("写入服务失败：{error}")
+    }
 }
 
 /// 逐行读子进程 stdout。一次 read 可能带回多行（日志 + 响应挤在同一个
@@ -402,7 +410,7 @@ async fn read_result<R: tokio::io::AsyncRead + Unpin>(
             .await
             .map_err(|error| format!("读取服务输出失败：{error}"))?;
         if read == 0 {
-            return Err(format!("服务在握手完成前结束了{}", overlong_note(reader)));
+            return Err(format!("{STDIO_CLOSED}{}", overlong_note(reader)));
         }
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;

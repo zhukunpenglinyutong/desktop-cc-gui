@@ -131,6 +131,22 @@ done
     let _ = std::fs::remove_file(script);
 }
 
+#[tokio::test]
+async fn closed_stdio_reports_early_end_on_either_side_of_the_handshake() {
+    let (mut client, server) = tokio::io::duplex(64);
+    drop(server);
+    let write = write_message(&mut client, &initialize_request())
+        .await
+        .unwrap_err();
+    let read = read_result(&mut LineReader::new(client), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(write, "服务在握手完成前结束了通信");
+    assert_eq!(read, write);
+    let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    assert_eq!(write_error(other), "写入服务失败：denied");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_probe_reports_exit_before_handshake_and_timeout() {

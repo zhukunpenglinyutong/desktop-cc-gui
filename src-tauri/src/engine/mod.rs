@@ -58,6 +58,8 @@ mod usage;
 pub mod wsl_transport;
 
 pub(crate) use codex_app::rename_codex_thread;
+#[cfg(unix)]
+pub(crate) use detach::detach_from_terminal;
 pub(crate) use resolve::command_for_binary;
 
 // Event types and tool-call/todo payload helpers (events.rs).
@@ -69,8 +71,6 @@ pub(crate) use events::{
 };
 pub use events::{EngineEvent, TodoItem, TodosPayload};
 pub use plan_review::{PlanApproval, PlanReview, PlanReviewKind};
-#[cfg(unix)]
-pub(crate) use detach::detach_from_terminal;
 // Live child-process registry (registry.rs).
 pub(crate) use registry::{kill_process_group, next_virtual_pid};
 pub use registry::{ChildEntry, ProcessRegistry};

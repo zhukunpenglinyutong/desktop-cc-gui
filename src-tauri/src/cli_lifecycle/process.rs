@@ -1,4 +1,5 @@
 use crate::event_sink::{BroadcastEmit, EventSink, CLI_UPDATE_PROGRESS_EVENT};
+use std::future::Future;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -126,7 +127,11 @@ async fn run_command(
         drop(tree_guard);
         Ok::<_, std::io::Error>((status, timed_out))
     };
-    let (result, stdout, stderr) = tokio::join!(wait, stdout, stderr);
+    let (result, stdout, stderr) = if reporter.is_some() {
+        collect_install_progress(wait, stdout, stderr).await
+    } else {
+        tokio::join!(wait, stdout, stderr)
+    };
     if let Some(progress) = reporter {
         let success = result
             .as_ref()
@@ -142,6 +147,16 @@ async fn run_command(
         stderr,
         timed_out,
     })
+}
+
+/// Check the deadline first. Break ties between ready streams in stdout's
+/// favor on every wake. Two pipes cannot recover the writer's total order.
+async fn collect_install_progress<T>(
+    wait: impl Future<Output = T>,
+    stdout: impl Future<Output = String>,
+    stderr: impl Future<Output = String>,
+) -> (T, String, String) {
+    tokio::join!(biased; wait, stdout, stderr)
 }
 
 async fn read_pipe<R: AsyncRead + Unpin>(
@@ -184,19 +199,22 @@ async fn read_progress<R: AsyncRead + Unpin>(pipe: R, mut emit: impl FnMut(Strin
         let keep = end.min(CAPTURE_CAP_BYTES + 1 - pending.len());
         pending.extend_from_slice(&data[..keep]);
         input.consume(end + usize::from(newline));
-        if !newline && !eof {
-            continue;
+        if newline || eof {
+            if newline && pending.last() == Some(&b'\r') {
+                pending.pop();
+            }
+            let line = String::from_utf8_lossy(&pending);
+            if captured.len() + line.len() < CAPTURE_CAP_BYTES {
+                captured.push_str(&line);
+                captured.push('\n');
+            }
+            emit(line.chars().take(PROGRESS_LINE_CAP).collect());
+            pending.clear();
         }
-        if newline && pending.last() == Some(&b'\r') {
-            pending.pop();
+        // Give the other pipe a turn even during an endless line.
+        if !eof && input.buffer().is_empty() {
+            tokio::task::yield_now().await;
         }
-        let line = String::from_utf8_lossy(&pending);
-        if captured.len() + line.len() < CAPTURE_CAP_BYTES {
-            captured.push_str(&line);
-            captured.push('\n');
-        }
-        emit(line.chars().take(PROGRESS_LINE_CAP).collect());
-        pending.clear();
     }
     captured
 }
@@ -204,6 +222,25 @@ async fn read_progress<R: AsyncRead + Unpin>(pipe: R, mut emit: impl FnMut(Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_stdout_goes_first_but_a_long_line_yields_to_stderr() {
+        let stdout = format!("start\n{}\n", "x".repeat(128 * 1024));
+        let order = &std::cell::RefCell::new(Vec::new());
+        // Both pipes become readable together after earlier empty polls.
+        let ready = |bytes, phase| async move {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            read_progress(bytes, |_| order.borrow_mut().push(phase)).await
+        };
+        collect_install_progress(
+            std::future::ready(()),
+            ready(stdout.as_bytes(), "stdout"),
+            ready(&b"warning\n"[..], "stderr"),
+        )
+        .await;
+        assert_eq!(*order.borrow(), ["stdout", "stderr", "stdout"]);
+    }
 
     #[tokio::test]
     async fn progress_drains_long_lines_and_preserves_unicode_and_final_fragments() {
