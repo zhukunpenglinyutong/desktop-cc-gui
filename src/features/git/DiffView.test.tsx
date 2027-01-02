@@ -160,4 +160,21 @@ describe("DiffView", () => {
     expect(ipcMock.gitDiffImages).not.toHaveBeenCalled();
     expect(container.textContent).toContain("+new");
   });
+
+  it("does not number the missing-newline marker as a source line", async () => {
+    ipcMock.gitDiff.mockResolvedValue(
+      "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n",
+    );
+    await render({ file: "src/app.ts", staged: false });
+    const rows = [...container.querySelectorAll("div.font-mono")].map((row) =>
+      [...row.children].map((cell) => cell.textContent?.trim()).join("|"),
+    );
+    expect(rows.slice(1, 6)).toEqual([
+      "1|1|a",
+      "2||-b",
+      "||\\ No newline at end of file",
+      "|2|+c",
+      "||\\ No newline at end of file",
+    ]);
+  });
 });

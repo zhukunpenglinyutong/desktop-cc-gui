@@ -179,6 +179,10 @@ function scanPatch(patch: string, limit: number): { preview: BoundedDiffLines; f
       if (lines.length < limit) lines.push({ type: "header", text: raw });
       if (lines.length < limit) lines.push({ type: "header", text: next });
       next = cursor.next();
+    } else if (raw.startsWith("\\")) {
+      // `\ No newline at end of file` belongs to the previous line, not to
+      // either file, so it takes no line number.
+      if (lines.length < limit) lines.push({ type: "ctx", text: raw });
     } else if (raw.startsWith("-")) {
       remaining--;
       delCount++;
