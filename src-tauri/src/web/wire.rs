@@ -24,8 +24,9 @@ impl Encoding {
         }
     }
 
-    pub(super) fn hello(self, version: &str) -> Message {
-        let mut hello = json!({"type": "hello", "version": version});
+    pub(super) fn hello(self, version: &str, permissions: &super::Permissions) -> Message {
+        let mut hello =
+            json!({"type": "hello", "version": version, "desktopPermissions": permissions});
         let encoding = match self {
             Self::Legacy => return Message::Text(hello.to_string().into()),
             Self::Json => "identity",
@@ -125,14 +126,17 @@ mod tests {
     #[test]
     fn remote_wire_hello_keeps_legacy_and_confirms_negotiated_encoding() {
         let hello = |encoding: Encoding| {
-            let Message::Text(text) = encoding.hello("1.2.9") else {
+            let Message::Text(text) = encoding.hello(
+                "1.2.9",
+                &crate::web::Permissions::from([("codex", "manual")]),
+            ) else {
                 panic!("expected text hello")
             };
             serde_json::from_str::<serde_json::Value>(text.as_str()).unwrap()
         };
         assert_eq!(
             hello(Encoding::negotiate(None, Some("gzip"))),
-            json!({"type":"hello","version":"1.2.9"})
+            json!({"type":"hello","version":"1.2.9","desktopPermissions":{"codex":"manual"}})
         );
         assert_eq!(
             hello(Encoding::negotiate(Some("2"), None))["encoding"],
@@ -140,7 +144,7 @@ mod tests {
         );
         assert_eq!(
             hello(Encoding::negotiate(Some("2"), Some("gzip"))),
-            json!({"type":"hello","version":"1.2.9","protocol":2,"encoding":"gzip"})
+            json!({"type":"hello","version":"1.2.9","protocol":2,"encoding":"gzip","desktopPermissions":{"codex":"manual"}})
         );
     }
 

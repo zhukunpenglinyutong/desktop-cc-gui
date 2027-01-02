@@ -17,6 +17,8 @@ struct SendMessageArgs {
     model: Option<String>,
     effort: Option<String>,
     permission: Option<String>,
+    #[serde(default)]
+    follow_desktop_permission: bool,
     provider_id: Option<String>,
     /// Desktop-only feature; default keeps older web clients compatible.
     #[serde(default)]
@@ -66,11 +68,26 @@ struct AnswerQuestionArgs {
     answers: Option<Value>,
 }
 
+impl SendMessageArgs {
+    // Validate at dispatch, including queued messages. Neither escalation nor
+    // revocation should silently change the mode the sender saw.
+    fn check_permission(&self, current: &crate::web::Permissions) -> Result<(), String> {
+        if self.follow_desktop_permission {
+            let actual = current.get(self.engine.as_str()).copied();
+            if actual.is_none() || actual != self.permission.as_deref() {
+                return Err("CCGUI_DESKTOP_PERMISSION_CHANGED".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 routes! {
     Engine(app) async;
 
     // engine
-    send_message(a: SendMessageArgs) =>
+    send_message(a: SendMessageArgs) => {
+        a.check_permission(&app.state::<crate::AppState>().web.permissions.borrow())?;
         ser(crate::engine::send_message(
             app.state(),
             a.engine,
@@ -88,7 +105,8 @@ routes! {
             remote_computer_use(a.computer_use),
             a.memory_bot,
         )
-        .await),
+        .await)
+    },
     close_idle_codebuddy(a: SessionIdArgs) =>
         ser(crate::engine::close_idle_codebuddy(app.state(), a.session_id).await),
     prewarm_omp_session(a: PrewarmOmpArgs) =>
@@ -132,10 +150,46 @@ routes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn following_composer_rejects_stale_or_missing_modes_before_launch() {
+        let web = crate::web::WebAccessState::default();
+        let mut request: SendMessageArgs = parse_args(serde_json::json!({
+            "engine":"codex", "workspacePath":"/work", "prompt":"test",
+            "permission":"bypass", "followDesktopPermission":true
+        }))
+        .unwrap();
+        assert!(request.check_permission(&web.permissions.borrow()).is_err());
+        let modes = crate::web::composer_permissions;
+        assert!(modes("unknown").is_err());
+        web.permissions.send_replace(modes("bypass").unwrap());
+        let mut phone = web.permissions.subscribe();
+        assert!(request.check_permission(&phone.borrow()).is_ok());
+        let manual = modes("manual").unwrap();
+        assert_eq!(manual["codex"], "manual");
+        assert_eq!(manual["agy"], "auto");
+        web.permissions.send_replace(manual);
+        web.permissions.send_replace(modes("auto").unwrap());
+        assert_eq!(phone.borrow_and_update()["codex"], "auto");
+        assert_eq!(
+            request.check_permission(&phone.borrow()),
+            Err("CCGUI_DESKTOP_PERMISSION_CHANGED".into())
+        );
+        request.permission = None;
+        assert!(request.check_permission(&phone.borrow()).is_err());
+        request.permission = Some("auto".into());
+        assert!(request.check_permission(&phone.borrow()).is_ok());
+        request.engine = "unknown".into();
+        assert!(request.check_permission(&phone.borrow()).is_err());
+    }
+
     #[test]
     fn remote_send_keeps_old_defaults_and_ignores_driver_requests() {
         let mut raw = serde_json::json!({"engine":"omp","workspacePath":"demo","prompt":"中文🧑‍💻"});
         let old: SendMessageArgs = parse_args(raw.clone()).unwrap();
+        assert!(old
+            .check_permission(&crate::web::Permissions::new())
+            .is_ok());
         assert_eq!(old.prompt, "中文🧑‍💻");
         assert_eq!(old.native_compact, None);
         assert!(old.prompt_contributions.is_empty());

@@ -154,6 +154,7 @@ fn omitted_desktop_capabilities_keep_the_unknown_command_error() {
         "plugin_install_from_marketplace",
         "plugin_uninstall",
         "plugin_set_enabled",
+        "publish_composer_permission",
         "web_access_start",
         "web_access_stop",
         "web_access_rotate_token",

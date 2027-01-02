@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import i18n from "./lib/i18n";
 import { ipc } from "./lib/ipc";
+import { startDesktopPermissionSync } from "./features/chat/store/desktop-permission-sync";
 import { applyTheme, THEME_STORAGE_KEY } from "./features/settings/theme";
 import { applyFontPreferences, readCachedFontPreferences } from "./features/settings/font";
 import { hydrateBetaFeatures } from "./features/settings/beta-features";
@@ -31,6 +32,9 @@ export function startApp() {
   // for the id has not reached the webview yet (tauri#15799). Patch it before
   // any component/effect can tear a listener down.
   installTauriUnlistenGuard();
+
+  const stopPermissionSync = startDesktopPermissionSync();
+  if (import.meta.hot && stopPermissionSync) import.meta.hot.dispose(stopPermissionSync);
 
   const stopPerformanceMonitor = initializePerformancePreference(() => {
     const state = useChatStore.getState();
