@@ -2,8 +2,9 @@
 Authenticode-signs one file for `tauri build`. release.yml merges this in as
 bundle.windows.signCommand only when a signing provider is configured; Tauri
 then calls it for the app exe, every extra binary, and the NSIS installer and
-uninstaller. The release workflow verifies the packaged executables before
-upload even when no provider is configured. Unsigned packages cannot ship.
+uninstaller. With a provider configured, both Windows jobs must verify every
+packaged executable before upload. Otherwise the workflow warns and skips
+Authenticode. Updater signatures are verified separately in either case.
 
 Providers, picked from the environment (first match wins):
 
@@ -31,9 +32,10 @@ function Find-SignTool {
     $onPath = Get-Command signtool.exe -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
     $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    $native = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
     $found = Get-ChildItem -Path $kits -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { $_.Directory.Name -eq 'x64' } |
-        Sort-Object { $_.Directory.Parent.Name } -Descending |
+        Where-Object { $_.Directory.Name -in @($native, 'x64') } |
+        Sort-Object { $_.Directory.Name -eq $native }, { $_.Directory.Parent.Name } -Descending |
         Select-Object -First 1
     if (-not $found) { throw 'windows-sign.ps1: signtool.exe not found (install the Windows SDK)' }
     return $found.FullName
