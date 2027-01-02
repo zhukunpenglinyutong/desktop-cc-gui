@@ -269,7 +269,7 @@ pub(crate) async fn plugin_exec_run(
     // Own process group (unix) so the timeout sweep below can take the
     // whole tree, not just the direct child.
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(&mut command);
     // Windows：别让控制台子进程弹出窗口/在 Windows Terminal 开选项卡（宿主其它 spawn 点
     // 都用了 hide_console，插件桥是唯一漏的；不加则插件每次 exec/spawn 都闪控制台）。
     #[cfg(windows)]

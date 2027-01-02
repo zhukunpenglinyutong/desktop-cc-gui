@@ -22,6 +22,8 @@ mod codex_approval;
 mod codex_provider_env;
 mod codex_read_only;
 pub(crate) mod codex_usage;
+#[cfg(unix)]
+mod detach;
 pub mod dsh;
 mod dsh_images;
 mod dsh_session;
@@ -56,6 +58,8 @@ mod usage;
 pub mod wsl_transport;
 
 pub(crate) use codex_app::rename_codex_thread;
+#[cfg(unix)]
+pub(crate) use detach::detach_from_terminal;
 pub(crate) use resolve::command_for_binary;
 
 // Event types and tool-call/todo payload helpers (events.rs).
