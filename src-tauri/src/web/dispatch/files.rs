@@ -49,6 +49,12 @@ struct SearchTextArgs {
 }
 
 #[derive(Deserialize)]
+struct SymbolArgs {
+    path: String,
+    query: crate::files::SymbolQuery,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchMessagesArgs {
     query: String,
@@ -83,6 +89,8 @@ routes! {
         ser(crate::files::paste_item(app.state(), a.source, a.target_dir).await),
     search_text(a: SearchTextArgs) =>
         ser(crate::files::search_text(app.state(), a.path, a.query).await),
+    find_symbol_sources(a: SymbolArgs) =>
+        ser(crate::files::find_symbol_sources(app.state(), a.path, a.query).await),
     search_messages(a: SearchMessagesArgs) =>
         ser(crate::history::search::search_messages(app.state(), a.query, a.limit, a.offset).await),
     list_file_index(a: FileIndexArgs) =>

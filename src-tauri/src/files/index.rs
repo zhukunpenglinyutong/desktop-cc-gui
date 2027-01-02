@@ -4,7 +4,7 @@ use std::path::Path;
 const MAX_SEARCH_RESULTS: usize = 200;
 /// @-mention file index: bounds the walk on monster trees (the gitignore
 /// filter drops build output, the cap is the last line of defense).
-const MAX_INDEX_ENTRIES: usize = 20_000;
+pub(super) const MAX_INDEX_ENTRIES: usize = 20_000;
 
 fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
@@ -162,25 +162,7 @@ pub(super) fn list_file_index_blocking(
 ) -> Result<Vec<FileIndexEntry>, String> {
     let root = ensure_allowed(path, db)?;
     let mut out: Vec<FileIndexEntry> = Vec::new();
-    let walker = ignore::WalkBuilder::new(&root)
-        .hidden(true)
-        .ignore(!include_ignored)
-        .git_ignore(!include_ignored)
-        .git_global(!include_ignored)
-        .git_exclude(!include_ignored)
-        .require_git(false)
-        .follow_links(false)
-        .filter_entry(move |e| {
-            if !e.file_type().is_some_and(|t| t.is_dir()) {
-                return true;
-            }
-            if e.file_name() == "node_modules" || e.file_name() == "target" {
-                return false;
-            }
-            !(include_ignored && e.file_name() == "__pycache__")
-        })
-        .build();
-    for entry in walker {
+    for entry in workspace_walk(&root, include_ignored) {
         let Ok(entry) = entry else { continue };
         let p = entry.path();
         if p == root {
@@ -200,6 +182,27 @@ pub(super) fn list_file_index_blocking(
         }
     }
     Ok(out)
+}
+
+pub(super) fn workspace_walk(root: &Path, include_ignored: bool) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .ignore(!include_ignored)
+        .git_ignore(!include_ignored)
+        .git_global(!include_ignored)
+        .git_exclude(!include_ignored)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(move |e| {
+            if !e.file_type().is_some_and(|t| t.is_dir()) {
+                return true;
+            }
+            if e.file_name() == "node_modules" || e.file_name() == "target" {
+                return false;
+            }
+            !(include_ignored && e.file_name() == "__pycache__")
+        })
+        .build()
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ import i18n from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   getAppSettings: vi.fn(),
+  findSymbolSources: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
   readSessionFile: vi.fn(),
@@ -169,6 +170,94 @@ describe("session editor recovery and wrapping", () => {
     expect(mocks.writeFile).toHaveBeenCalledTimes(saving ? 2 : 1);
     expect(mocks.writeFile).toHaveBeenLastCalledWith(to, "A 草稿🙂", "utf-8", false, "lf");
     expect(useFilesStore.getState().dirtyPaths).toEqual({});
+  });
+
+  it("navigates both ways using open drafts, keeps the split and selects just the symbol", async () => {
+    const previous = useFilesStore.getState().root;
+    const files = useFilesStore.getState();
+    const main = "/repo/main.ts";
+    const lib = "/repo/lib.ts";
+    const original = "export function format() {}";
+    const caller = "'🍊'; format(); format()";
+    mocks.readFile.mockImplementation(async path => ({
+      kind: "text", text: path === main ? caller : original, dataUrl: null, truncated: false,
+    }));
+    mocks.findSymbolSources.mockResolvedValue({
+      partial: false, files: [{ rel: "lib.ts", text: original }, { rel: "../escape.ts", text: original }],
+    });
+    useFilesStore.setState({ root: "/repo" });
+    try {
+      await files.openFile(lib, undefined, "left");
+      await act(async () => root.render(<Center />));
+      const libView = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+      await act(async () => libView.dispatch({ changes: { from: 0, insert: "// 草稿\n" } }));
+      await act(async () => files.openFile(main));
+      const views = container.querySelectorAll<HTMLElement>(".cm-editor");
+      const mainView = EditorView.findFromDOM(views[1])!;
+      const locations = (kind: string) => container.querySelectorAll<HTMLButtonElement>(`[data-symbol-location="${kind}"]`);
+      const click = async (view: EditorView) => {
+        const link = view.dom.querySelector<HTMLElement>(".cm-symbol-link")!;
+        await act(async () => {
+          link.click();
+          await new Promise(resolve => setTimeout(resolve, 250));
+        });
+      };
+      expect(mocks.findSymbolSources).not.toHaveBeenCalled();
+      await click(mainView);
+      expect(locations("definition")).toHaveLength(1);
+      expect(locations("definition")[0].textContent).toContain("lib.tsL2");
+      await act(async () => locations("definition")[0].click());
+      expect(useFilesStore.getState()).toMatchObject({ activeFilePath: lib, dirtyPaths: { [lib]: true }, fileSplit: { side: "left" } });
+      expect(libView.state.selection.main.from).toBe(libView.state.doc.line(2).from + 16);
+      expect(libView.state.sliceDoc(libView.state.selection.main.from, libView.state.selection.main.to)).toBe("format");
+      act(() => libView.dispatch({ selection: { anchor: 0 } }));
+      await click(libView);
+      expect(locations("reference")).toHaveLength(2);
+      await act(async () => locations("reference")[1].click());
+      expect(mainView.state.selection.main.from).toBe(caller.lastIndexOf("format"));
+      expect(document.activeElement).toBe(mainView.contentDOM);
+      expect(mocks.readFile).toHaveBeenCalledTimes(2);
+      expect(mocks.writeFile).not.toHaveBeenCalled();
+    } finally {
+      act(() => useFilesStore.setState({ root: previous }));
+    }
+  });
+
+  it("discards cancelled or late lookups and keeps local results when the workspace read fails", async () => {
+    const path = "/repo/math.js";
+    const previous = useFilesStore.getState().root;
+    const pending = Promise.withResolvers<unknown>();
+    mocks.findSymbolSources.mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error("unavailable"));
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "function sum() {}\nsum()", truncated: false });
+    useFilesStore.setState({ root: "/repo" });
+    try {
+      await useFilesStore.getState().openFile(path);
+      await act(async () => root.render(<EditorPane path={path} />));
+      const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+      const click = async () => {
+        await act(async () => {
+          view.dom.querySelectorAll<HTMLElement>(".cm-symbol-link")[1].click();
+          await new Promise(resolve => setTimeout(resolve, 250));
+        });
+      };
+      await click();
+      expect(container.textContent).toContain(i18n.t("files.symbols.loading"));
+      act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+      await click();
+      await act(async () => pending.resolve({ partial: false, files: [{ rel: "late.js", text: "sum()" }] }));
+      expect(container.textContent).toContain(i18n.t("files.symbols.workspaceError"));
+      expect(container.textContent).not.toContain("late.js");
+      await act(async () => container.querySelector<HTMLButtonElement>("[data-symbol-location]")!.click());
+      expect(view.state.selection.main.from).toBe(9);
+      expect(useFilesStore.getState().fileSplit).toBeNull();
+      await act(async () => {
+        view.dom.querySelectorAll<HTMLElement>(".cm-symbol-link")[1].click();
+        await new Promise(resolve => setTimeout(resolve, 250));
+      });
+      expect(mocks.findSymbolSources).toHaveBeenCalledTimes(2);
+    } finally {
+      act(() => useFilesStore.setState({ root: previous }));
+    }
   });
 
   it("does not open HTML preview when a Markdown preview is renamed", async () => {

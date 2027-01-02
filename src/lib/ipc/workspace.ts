@@ -184,6 +184,23 @@ export interface SearchHit {
   line: number;
   text: string;
 }
+
+export interface SymbolQuery {
+  names: string[];
+  extensions: string[];
+  preferred?: string;
+}
+
+export interface SymbolSource {
+  rel: string;
+  text: string;
+}
+
+export interface SymbolSources {
+  files: SymbolSource[];
+  partial: boolean;
+}
+
 /** One render-safe snippet segment (`search_messages`): `marked` spans are
  *  the query match, everything else is plain message text. */
 export interface SnippetPart {

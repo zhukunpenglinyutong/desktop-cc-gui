@@ -193,6 +193,7 @@ pub(super) const HANDLER: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::ge
     files::paste_clipboard_items,
     files::create_file,
     files::search_text,
+    files::find_symbol_sources,
     files::list_file_index,
     // composer `/` slash-command picker
     slash_commands::list_slash_commands,

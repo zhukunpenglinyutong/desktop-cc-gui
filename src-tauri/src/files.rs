@@ -4,6 +4,7 @@ mod access;
 mod copy;
 mod encoding;
 mod index;
+mod symbols;
 
 use serde::Serialize;
 use std::path::Path;
@@ -16,6 +17,7 @@ pub(crate) use access::{
 };
 pub(crate) use copy::rename_exclusive;
 pub(crate) use encoding::{image_mime, is_image};
+pub use symbols::{SymbolQuery, SymbolSources};
 
 use access::grant_dir_for;
 use copy::{copy_clipboard_items_into, copy_item_into_dir};
@@ -462,6 +464,18 @@ pub async fn search_text(
 ) -> Result<Vec<SearchHit>, String> {
     let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || search_text_blocking(&db, &path, &query))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn find_symbol_sources(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    path: String,
+    query: SymbolQuery,
+) -> Result<SymbolSources, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || symbols::find_sources(&db, &path, query))
         .await
         .map_err(|e| e.to_string())?
 }

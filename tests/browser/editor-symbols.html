@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <title>源码跳转回归</title>
+  </head>
+  <body>
+    <main id="fixture" style="display:flex;height:100dvh"></main>
+    <script type="module">
+      import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+      // Install before loading the transport. This page needs no native host.
+      mockWindows("main");
+      mockIPC((cmd) => {
+        if (cmd === "get_app_settings") return {};
+        throw new Error(`Unexpected fixture command: ${cmd}`);
+      }, { shouldMockEvents: true });
+      await import("./editor-symbols.tsx");
+    </script>
+  </body>
+</html>
