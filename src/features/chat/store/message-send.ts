@@ -1,3 +1,4 @@
+import { abandonPendingPromptSuggestion, beginPromptSuggestionTurn } from "../prompt-suggestions";
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -88,6 +89,7 @@ function resolveSelection({ get }: SendContext, tab: ActiveSession, key: string)
 }
 
 function beginTurn(
+  hookRunId: string,
   context: SendContext,
   tab: ActiveSession,
   composerText: string,
@@ -140,10 +142,11 @@ function beginTurn(
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
     return null;
   }
+  // 插件可能因会话忙而被拒绝，确认能发送后再清除上一轮建议。
+  if (options?.sendSource && options.sendSource !== "user") beginPromptSuggestionTurn(key, hookRunId, false, true);
   const { model, effort, provider } = resolveSelection(context, tab, key);
   // Optimistic user message.
   const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
-  const hookRunId = newId();
   const priorRoutes = new Set(routedRunsFor(key));
   // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
   const pendingSend = { cancelled: false, runId: hookRunId };
@@ -354,6 +357,7 @@ function startTurn(
     sessionId: tab.sessionId,
     prompt,
     promptContributions,
+    sendSource: options?.sendSource ?? "user",
     nativeCompact: options?.nativeCompact === true,
     imagePaths: images.length ? images : null,
     model,
@@ -378,6 +382,7 @@ function rejectTurn(
   const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle, dropRunUsage } } = context;
   if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
   else finishRunLifecycle(hookRunId, "failed", String(error));
+  if (pendingSends.get(key) === pendingSend) abandonPendingPromptSuggestion(key);
   settleLaunch();
   // An authoritative terminal event already completed this turn. Its
   // late transport error must not fail another turn using the same key.
@@ -459,6 +464,12 @@ export async function sendPrompt(
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
   const composerText = prompt;
+  const engine = tab.engine;
+  const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+  const hookRunId = newId();
+  const sendSource = options?.sendSource ?? "user";
+  // 在解析 Bot 或等待插件前就接收本轮编辑，后续绑定真实 runId 时保留忽略状态。
+  if (sendSource === "user") beginPromptSuggestionTurn(key, hookRunId, false, true);
   // A pinned bot's assembled prompt rides along as a tail block the
   // transcript keeps (the bubble strips it back out for display). Slash
   // prompts ("/compact") never get it, and a re-sent committed message
@@ -503,9 +514,12 @@ export async function sendPrompt(
       }
     }
   }
-  const turn = beginTurn(context, tab, composerText, prompt, images, options, queued);
-  if (!turn) return false;
-  const { key, engine, hookRunId, workspace, pendingSend, releaseUnacked } = turn;
+  const turn = beginTurn(hookRunId, context, tab, composerText, prompt, images, options, queued);
+  if (!turn) {
+    if (sendSource === "user") abandonPendingPromptSuggestion(key, hookRunId);
+    return false;
+  }
+  const { workspace, pendingSend, releaseUnacked } = turn;
   const pendingSwitch = get().pendingRuntimeSwitch;
   const switchEvent = switchForTurn(turn, pendingSwitch);
   if (switchEvent) {

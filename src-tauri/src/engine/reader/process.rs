@@ -174,7 +174,12 @@ impl Control {
         // read_line_capped 可在半行处让出执行权，此时仍不能把剩余字节归入新轮。
         let can_switch = can_commit && output.pipe.line_buf.is_empty() && !child_exited;
         let deadline = state.next_permission_deadline();
+        let prediction_deadline = state.prompt_suggestion_deadline;
         let read = tokio::select! {
+            _ = async { tokio::time::sleep_until(prediction_deadline.unwrap()).await }, if prediction_deadline.is_some() => {
+                ctx.core.expire_prompt_suggestion(state);
+                return ReadAction::Again;
+            }
             // 已经到达的自动续答优先于待投递消息。只在驻留时排序，不影响其他引擎和权限超时。
             action = output.pipe.next_input(ctx, state, frame, can_switch, child_exited) => match action {
                 Some(line) => line,
@@ -269,7 +274,9 @@ fn parse_output(ctx: &RunContext, state: &mut TurnState, line: Vec<u8>) -> Vec<E
         return Vec::new();
     }
     state.saw_any_output = true;
-    crate::engine::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
+    if !(state.saw_done && ctx.core.prompt_suggestions_active()) {
+        crate::engine::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
+    }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         if let Some(deadline) = state.followup_deadline.as_mut() {
             if value["type"] == "system" && value["subtype"] == "api_retry" {
@@ -293,10 +300,11 @@ fn parse_output(ctx: &RunContext, state: &mut TurnState, line: Vec<u8>) -> Vec<E
     events
 }
 
-async fn settle_permissions(
+async fn prepare_background_turn(
     ctx: &RunContext,
     state: &mut TurnState,
     child_exited: bool,
+    handoff: bool,
     event: &EngineEvent,
 ) -> bool {
     // A parked Claude turn keeps stdin alive for its background tasks.
@@ -314,6 +322,17 @@ async fn settle_permissions(
             {
                 ctx.dispatch_event(state, EngineEvent::Error(error));
                 return false;
+            }
+        }
+        if !handoff && ctx.core.prompt_suggestions && !state.prediction_init_rejected {
+            // 驻留期间 CLI 可能自行续答，在公布可复用状态前先暂停预测。
+            let off = crate::engine::prompt_suggestions::claude_prediction_control(false);
+            let write = ctx.core.registry.write_line(&ctx.core.run_id, off);
+            if !matches!(
+                tokio::time::timeout(PREDICTION_EXIT_GRACE, write).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("[claude] failed to pause predictions on the background process");
             }
         }
     }
@@ -552,10 +571,12 @@ pub(crate) async fn run_process_reader(
             .any(|event| matches!(event, EngineEvent::SessionId(_)));
         for mut event in events {
             control.usage.before_terminal(&ctx, &mut state, &mut event);
-            if !settle_permissions(&ctx, &mut state, output.child_exited, &event).await {
+            let handoff = !matches!(control.frame, Frame::Idle);
+            if !prepare_background_turn(&ctx, &mut state, output.child_exited, handoff, &event)
+                .await
+            {
                 break 'read;
             }
-            let handoff = !matches!(control.frame, Frame::Idle);
             control.frame.note_control_request(&event);
             if decline_hidden_question(&ctx, &state, handoff, &event, &mut control.declines) {
                 continue;

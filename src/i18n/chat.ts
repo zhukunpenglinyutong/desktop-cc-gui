@@ -276,6 +276,11 @@ export function chatMessages(text: Localize) {
       "Type a message. Cmd+Enter to send, or @ to reference, # for agents",
       "메시지를 입력하세요. Cmd+Enter로 보내기, @로 참조, #으로 에이전트 선택",
     ),
+    promptSuggestionHint: text(
+      "Tab 接受下一句建议，Esc 忽略",
+      "Tab to accept the next prompt suggestion; Esc to dismiss",
+      "Tab으로 다음 프롬프트 제안 수락, Esc로 숨김",
+    ),
     inputPlaceholderCmdEnterCtrl: text(
       "输入消息，Ctrl+Enter 发送，或 @引用、#智能体",
       "Type a message. Ctrl+Enter to send, or @ to reference, # for agents",

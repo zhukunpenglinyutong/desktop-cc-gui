@@ -70,6 +70,7 @@ fn fixture(run_id: &str) -> (TurnCore, SendRequest, Arc<CollectingEmitter>) {
     let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
     let registry = Arc::new(ProcessRegistry::default());
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(emitter.clone()),
         registry: Arc::clone(&registry),
         engine_id: "opencode".to_string(),
@@ -462,6 +463,7 @@ async fn form_and_permission_reply_failures_interrupt_the_session_and_settle() {
         fn emit_json(&self, _: &str, _: &str) {}
     }
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(Arc::new(Sink)),
         registry: Arc::default(),
         engine_id: "opencode".into(),

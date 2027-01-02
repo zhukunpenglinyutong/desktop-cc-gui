@@ -3,7 +3,7 @@ import { withGrantRetry } from "../grant";
 import { invokePersisted } from "./persistence";
 import type {
   Message, SessionMeta, SessionPage, SessionFileDocument, EngineInfo, ComputerUsePermissionStatus,
-  EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, CodexForkChannel,
+  ChatSendSource, EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, CodexForkChannel,
 } from "./conversation";
 import type {
   ClipboardFileSnapshot, MessageSearchPage,
@@ -29,6 +29,7 @@ export const conversationCommands = {
      *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
      *  仍然作为普通提示词发给 CLI。 */
     nativeCompact?: boolean;
+    sendSource: ChatSendSource;
     imagePaths: string[] | null;
     model: string | null;
     effort: string | null;

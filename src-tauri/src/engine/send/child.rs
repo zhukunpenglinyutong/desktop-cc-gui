@@ -170,6 +170,7 @@ async fn resume_codebuddy(
 }
 
 struct SpawnedChild {
+    claude_prediction_initialized: bool,
     child: Arc<TokioMutex<tokio::process::Child>>,
     pid: u32,
     stdout: tokio::process::ChildStdout,
@@ -205,6 +206,7 @@ fn spawn_registered(run: &ChatRun<'_>, launch: &mut Launch) -> Result<SpawnedChi
         }
     };
 
+    let mut claude_prediction_initialized = false;
     let mut pending = Some(child);
     let result = run.state.processes.activate_launch(
         &run.run_id,
@@ -212,6 +214,21 @@ fn spawn_registered(run: &ChatRun<'_>, launch: &mut Launch) -> Result<SpawnedChi
         launch.built.preassigned_session_id.as_deref(),
         |entry| {
             let mut child = pending.take().expect("reservation activated once");
+            // 只有新进程需要初始化，复用时按回合更新临时开关。
+            if run.engine == "claude"
+                && launch.built.stdin_payload.is_some()
+                && run
+                    .state
+                    .processes
+                    .activate_prediction(&run.run_id, run.prediction_generation)
+            {
+                claude_prediction_initialized = true;
+                launch.built.stdin_payload = launch
+                    .built
+                    .stdin_payload
+                    .take()
+                    .map(|payload| prompt_suggestions::claude_payload(&payload));
+            }
             entry.stdin = spawn_stdin_writer(
                 &mut child,
                 launch.built.stdin_payload.take(),
@@ -231,6 +248,7 @@ fn spawn_registered(run: &ChatRun<'_>, launch: &mut Launch) -> Result<SpawnedChi
         let _ = child.start_kill();
     }
     Ok(SpawnedChild {
+        claude_prediction_initialized,
         child: result?,
         pid,
         stdout,
@@ -254,6 +272,7 @@ fn read_child(
         ..
     } = prepared;
     let SpawnedChild {
+        claude_prediction_initialized,
         child,
         pid,
         stdout,
@@ -285,7 +304,11 @@ fn read_child(
 
     artifacts.transfer(&mut launch.built);
     let ctx = RunContext {
-        core: run.core(followup),
+        // 进程初始化能力与当前授权独立。关闭开关可能恰好发生在启动和创建读取器之间。
+        core: TurnCore {
+            prompt_suggestions: claude_prediction_initialized,
+            ..run.core(followup)
+        },
         engine_impl: launch.engine_impl,
         pid,
         preassigned_session_id: launch.built.preassigned_session_id.clone(),

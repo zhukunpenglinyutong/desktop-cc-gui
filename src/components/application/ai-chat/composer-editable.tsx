@@ -34,6 +34,7 @@ interface EditableProps {
   completionSuffix: string;
   /** Accept the ghost suggestion: returns the full text, or null. */
   acceptCompletion: () => string | null;
+  dismissCompletion?: () => void;
   setEditableText: (text: string) => void;
   handleHistoryKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => boolean;
   /** Editing a recalled prompt ends history navigation without changing text. */
@@ -146,7 +147,14 @@ function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>, props: Editabl
     return;
   }
   // Tab accepts the ghost-text history completion (never mid-IME).
-  if (event.key === "Tab" && completionSuffix) {
+  const { mentionOpen, slashOpen, botOpen, promptOpen, dismissCompletion } = props;
+  const pickerOpen = mentionOpen || slashOpen || botOpen || promptOpen;
+  if (!pickerOpen && event.key === "Escape" && completionSuffix && dismissCompletion) {
+    event.preventDefault();
+    dismissCompletion();
+    return;
+  }
+  if (!pickerOpen && event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && completionSuffix) {
     event.preventDefault();
     const full = acceptCompletion();
     if (full !== null) setEditableText(full);
@@ -194,6 +202,7 @@ export function ComposerEditable(props: EditableProps) {
       data-placeholder={placeholder ?? (sendShortcut === "cmdEnter"
         ? t(isMac ? "chat.inputPlaceholderCmdEnter" : "chat.inputPlaceholderCmdEnterCtrl")
         : t("chat.inputPlaceholder"))}
+      aria-description={props.dismissCompletion ? t("chat.promptSuggestionHint") : undefined}
       data-completion-suffix={mentionOpen || slashOpen || botOpen || promptOpen ? undefined : completionSuffix || undefined}
       onInput={() => {
         // insertTextAtCaret's editing command fires input mid-insert. Acting

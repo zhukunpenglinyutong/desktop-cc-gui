@@ -117,6 +117,7 @@ impl Handshake<'_> {
         // the field is stable from 0.151, which also accepts the capability.
         // Experimental fields include the command's additional permissions.
         let experimental = manual
+            || self.core.prompt_suggestions
             || req.session_id.is_some()
             || codex_read_only::requested(req)
             || decision

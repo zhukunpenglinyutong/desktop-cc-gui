@@ -18,18 +18,19 @@ export { LANGUAGE_STORAGE_KEY } from "./useGeneralSettings";
 type Behavior = GeneralSettings["behavior"];
 
 function BehaviorSwitch({
-  field, anchor = field, selected, onChange,
+  field, anchor = field, selected, onChange, disabled,
 }: {
   field: keyof AppSettings;
   anchor?: string;
   selected: boolean;
+  disabled?: boolean;
   onChange: (value: boolean) => void;
 }) {
   const { t } = useTranslation();
   const label = t(`settings.${field}`);
   return (
     <SettingsRow anchor={anchor} label={label} description={t(`settings.${field}Desc`)}>
-      <Switch size="sm" aria-label={label} isSelected={selected} onChange={onChange} />
+      <Switch size="sm" aria-label={label} isSelected={selected} isDisabled={disabled} onChange={onChange} />
     </SettingsRow>
   );
 }
@@ -43,6 +44,8 @@ function BehaviorCard({
   onThinkingDefaultCollapsedChange,
   onAlwaysShowReplyDetailsChange,
   onNotificationPrefChange,
+  onPromptSuggestionsChange,
+  promptSuggestionsBusy,
 }: { settings: AppSettings } & Behavior) {
   const { t } = useTranslation();
   return (
@@ -94,6 +97,12 @@ function BehaviorCard({
             />
           );
         })}
+        <BehaviorSwitch
+          field="promptSuggestions"
+          selected={settings.promptSuggestions === true}
+          disabled={promptSuggestionsBusy}
+          onChange={(value) => void onPromptSuggestionsChange(value)}
+        />
         <PromptHistoryToggleRow />
         <FileTreeHideIgnoredRow />
       </SettingsCard>

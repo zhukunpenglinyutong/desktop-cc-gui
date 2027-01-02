@@ -566,6 +566,7 @@ async fn two_clients_answer_one_omp_request_only_once() {
     req.model = None;
     req.effort = None;
     let core = TurnCore {
+        prompt_suggestions: false,
         sink,
         registry: registry.clone(),
         engine_id: "omp".into(),
@@ -656,6 +657,7 @@ async fn a_refused_send_keeps_an_outside_edit_flagged() {
         fn emit_json(&self, _: &str, _: &str) {}
     }
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: crate::event_sink::EventSink::new(Arc::new(Discard)),
         registry: Arc::new(crate::engine::ProcessRegistry::default()),
         engine_id: "omp".into(),

@@ -14,6 +14,10 @@ import { normalizeEngineEvent, type EngineTerminalFact } from "../normalized-run
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 
+import {
+  bindPromptSuggestionRun, invalidatePromptSuggestionRun,
+} from "../prompt-suggestions";
+
 interface RunLifecycle {
   turnId: string;
   /** Exact local input before bot blocks, scoped to this resume attempt. */
@@ -179,6 +183,7 @@ export function bindRunLifecycle(
   runId: string,
   sessionId?: string | null,
 ): void {
+  bindPromptSuggestionRun(placeholderId, runId);
   const pending = pendingRuns.get(placeholderId);
   if (!pending) {
     // An early event already bound it (or the lifecycle is gone). Still record
@@ -228,6 +233,7 @@ export function finishRunLifecycle(
   error?: string,
   sessionId?: string | null,
 ): void {
+  if (status !== "completed") invalidatePromptSuggestionRun(runId);
   const lifecycle = runLifecycles.get(runId);
   if (!lifecycle) return;
   if (sessionId) lifecycle.sessionId = sessionId;

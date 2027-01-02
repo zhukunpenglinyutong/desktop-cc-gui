@@ -5,6 +5,7 @@ mod items;
 mod notifications;
 mod ordering;
 mod plan;
+mod predictions;
 mod provider;
 mod questions;
 mod shutdown;
@@ -49,6 +50,7 @@ fn test_core() -> (TurnCore, Arc<ProcessRegistry>, Arc<CollectingEmitter>) {
         },
     );
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(emitter.clone()),
         registry: Arc::clone(&registry),
         engine_id: "codex".to_string(),

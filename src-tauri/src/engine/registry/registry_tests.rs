@@ -24,8 +24,8 @@ fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         signature: Some([0; 32]),
         provider_id: None,
     };
-    registry.set_awaiting_followup("s-1", "run-1", prefs());
-    registry.set_awaiting_followup("s-2", "run-2", prefs());
+    registry.set_awaiting_followup("s-1", "run-1", prefs(), false);
+    registry.set_awaiting_followup("s-2", "run-2", prefs(), false);
 
     let waiting = registry.awaiting_followup("s-1").unwrap();
     assert_eq!(waiting.run_id, "run-1");
@@ -344,7 +344,7 @@ fn live_run_ids_answers_by_run_id_under_either_key() {
         signature: Some([0; 32]),
         provider_id: None,
     };
-    registry.set_awaiting_followup("session-b", "run-b", prefs);
+    registry.set_awaiting_followup("session-b", "run-b", prefs, false);
     assert!(registry.live_run_ids(&asked).is_empty());
     registry.clear_awaiting_followup("run-b");
     assert_eq!(registry.live_run_ids(&asked), ["run-b"]);
@@ -597,4 +597,147 @@ fn late_codebuddy_writer_cannot_take_a_retried_launch() {
     assert_eq!(registry.get("session").unwrap().pid, 0);
     assert!(registry.activate_codebuddy("same", "session", &current, &parked));
     assert_eq!(registry.get("same").unwrap().pid, 61);
+}
+
+#[test]
+fn prediction_revoked_after_done_check_cannot_park() {
+    let registry = Arc::new(ProcessRegistry::default());
+    let entry = stub_entry("just-done", 42);
+    registry.insert(entry.run_id.clone(), entry.clone());
+    registry.allow_prompt_suggestions(&entry.run_id, true);
+    assert!(registry.prompt_suggestions_allowed(&entry.run_id));
+    // Done passed its early check, then the settings write won the race.
+    registry.cancel_predictions();
+    assert!(!registry.park_prediction("claude", &entry.run_id, Some("session")));
+    assert!(registry.prediction(&entry.run_id).is_none());
+    assert!(!entry.killed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn delayed_prediction_stop_cannot_kill_a_replacement() {
+    let registry = Arc::new(ProcessRegistry::default());
+    let old = stub_entry("reused", 42);
+    registry.insert("reused".into(), old.clone());
+    registry.allow_prompt_suggestions("reused", true);
+    assert!(registry.park_prediction("claude", "reused", Some("session")));
+    registry.remove_run_if_pid("reused", old.pid);
+    let new = stub_entry("reused", 42);
+    registry.insert("reused".into(), new.clone());
+    registry.allow_prompt_suggestions("reused", true);
+    assert!(registry.park_prediction("claude", "reused", Some("session")));
+    registry.stop_prediction_if_current(old);
+    assert!(!new.killed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn prediction_tail_releases_chat_slot_and_alias_but_remains_controllable() {
+    let registry = Arc::new(ProcessRegistry::default());
+    let entry = stub_entry("predicting", 9);
+    let killed = entry.killed.clone();
+    registry.insert("predicting".into(), entry.clone());
+    registry.insert_alias("session".into(), entry);
+    registry.allow_prompt_suggestions("predicting", true);
+    assert!(registry.park_prediction("claude", "predicting", Some("session")));
+    assert_eq!(registry.active_run_count(), 0);
+    assert!(registry.get("session").is_none());
+    assert!(registry.get("predicting").is_some());
+    assert!(registry.live_run_ids(&["predicting".into()]).is_empty());
+    assert!(registry.kill("predicting"));
+    assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+    registry.remove_if_pid("predicting", 8);
+    assert!(registry.get("predicting").is_some());
+    registry.remove_if_pid("predicting", 9);
+    assert!(registry.get("predicting").is_none());
+    assert!(registry.prediction("predicting").is_none());
+}
+
+#[tokio::test]
+async fn prediction_tail_can_be_preempted_by_session_without_touching_active_runs() {
+    let registry = Arc::new(ProcessRegistry::default());
+    let old = stub_entry("predicting-old", 11);
+    let old_killed = old.killed.clone();
+    registry.insert("predicting-old".into(), old.clone());
+    registry.insert_alias("session-1".into(), old);
+    registry.allow_prompt_suggestions("predicting-old", true);
+    assert!(registry.park_prediction("claude", "predicting-old", None));
+
+    let active = stub_entry("active-new", 12);
+    let active_killed = active.killed.clone();
+    registry.insert("active-new".into(), active.clone());
+    // 旧 run id 即使恰好成为新会话别名，也不能被当作会话中断来查找。
+    registry.insert_alias("predicting-old".into(), active.clone());
+    registry.insert_alias("session-1".into(), active);
+
+    registry
+        .stop_predictions_for_session("codex", "session-1")
+        .await;
+    assert!(!old_killed.load(std::sync::atomic::Ordering::SeqCst));
+    registry
+        .stop_predictions_for_session("claude", "session-1")
+        .await;
+    assert!(old_killed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!active_killed.load(std::sync::atomic::Ordering::SeqCst));
+
+    // 按会话停止也能命中已泊车的预测进程。
+    let parked2 = stub_entry("predicting-2", 13);
+    let parked2_killed = parked2.killed.clone();
+    registry.insert("predicting-2".into(), parked2);
+    registry.allow_prompt_suggestions("predicting-2", true);
+    assert!(registry.park_prediction("codex", "predicting-2", Some("session-2")));
+    assert!(registry.kill("session-2"));
+    assert!(parked2_killed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn disabling_prediction_cancels_only_parked_tails() {
+    let registry = Arc::new(ProcessRegistry::default());
+    let claude = stub_entry("claude-tail", 21);
+    let codex = stub_entry("codex-tail", 22);
+    let active = stub_entry("active", 23);
+    for (engine, entry) in [("claude", &claude), ("codex", &codex)] {
+        registry.insert(entry.run_id.clone(), entry.clone());
+        registry.allow_prompt_suggestions(&entry.run_id, true);
+        assert!(registry.park_prediction(engine, &entry.run_id, Some("session")));
+    }
+    registry.insert(active.run_id.clone(), active.clone());
+    registry.insert_alias("session".into(), active.clone());
+    registry.allow_prompt_suggestions(&active.run_id, true);
+    registry.cancel_predictions();
+    assert!(claude.killed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(codex.killed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!active.killed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!registry.prompt_suggestions_allowed(&active.run_id));
+    assert_eq!(registry.active_run_count(), 1);
+}
+
+#[test]
+fn prompt_suggestion_gate_is_per_run_and_pruned_with_the_process() {
+    let registry = Arc::new(ProcessRegistry::default());
+    registry.insert("run-a".into(), stub_entry("run-a", 31));
+    registry.allow_prompt_suggestions("run-a", true);
+    registry.allow_prompt_suggestions("run-b", false);
+    assert!(registry.prompt_suggestions_allowed("run-a"));
+    assert!(!registry.prompt_suggestions_allowed("run-b"));
+
+    registry.remove_run_if_pid("run-a", 31);
+    assert!(!registry.prompt_suggestions_allowed("run-a"));
+    registry.allow_prompt_suggestions("run-b", true);
+    registry.cancel_predictions();
+    assert!(!registry.prompt_suggestions_allowed("run-b"));
+}
+
+#[test]
+fn prediction_tails_are_bounded_and_keep_normal_launch_accounting() {
+    let registry = ProcessRegistry::default();
+    for i in 0..16 {
+        let run = format!("prediction-{i}");
+        registry.insert(run.clone(), stub_entry(&run, i + 1));
+        registry.allow_prompt_suggestions(&run, true);
+        assert!(registry.park_prediction("claude", &run, None));
+    }
+    registry.insert("overflow".into(), stub_entry("overflow", 99));
+    registry.allow_prompt_suggestions("overflow", true);
+    assert!(!registry.park_prediction("claude", "overflow", None));
+    assert_eq!(registry.active_run_count(), 1);
+    assert!(registry.get("overflow").is_some());
 }

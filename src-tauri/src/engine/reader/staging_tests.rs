@@ -47,6 +47,7 @@ async fn launch_event_preserves_resolved_and_unresolved_alias_evidence() {
     let capture = Arc::new(Capture(Mutex::new(Vec::new())));
     let sink = event_sink::EventSink::new(capture.clone());
     let core = TurnCore {
+        prompt_suggestions: false,
         sink,
         registry: Arc::new(ProcessRegistry::default()),
         engine_id: "claude".into(),
@@ -108,6 +109,7 @@ async fn slash_commands_only_accept_claude_init_and_ignore_late_reports() {
             run_id: uuid::Uuid::new_v4().to_string(),
             db: None,
             followup: None,
+            prompt_suggestions: false,
         };
         let mut state = TurnState::new(None);
         state.slash_catalog = Some(Arc::clone(&catalog));
@@ -147,6 +149,7 @@ async fn agy_session_id_records_launch_workspace_before_first_scan() {
         )
         .unwrap();
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: event_sink::EventSink::new(Arc::new(Noop)),
         registry: Arc::new(ProcessRegistry::default()),
         engine_id: "agy".into(),
@@ -217,6 +220,7 @@ async fn reader_context_cleans_private_configs_on_completion_and_abort() {
         child.wait().await.unwrap();
         let ctx = RunContext {
             core: TurnCore {
+                prompt_suggestions: false,
                 sink: event_sink::EventSink::new(Arc::new(Noop)),
                 registry: Arc::new(ProcessRegistry::default()),
                 engine_id: "grok".into(),
@@ -286,6 +290,7 @@ async fn dropping_a_run_context_frees_the_runs_concurrency_slot() {
     registry.insert_alias("session-abort".into(), entry);
     let ctx = RunContext {
         core: TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(Arc::new(Noop)),
             registry: Arc::clone(&registry),
             engine_id: "grok".into(),

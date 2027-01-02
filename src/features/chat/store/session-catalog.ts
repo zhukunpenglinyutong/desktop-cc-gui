@@ -1,3 +1,4 @@
+import { clearSessionSuggestion, setPromptSuggestionsEnabled } from "../prompt-suggestions";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import { ipc, type EngineInfo, type SessionMeta, type Workspace } from "@/lib/ipc";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
@@ -186,6 +187,18 @@ function restoreTabs(
   return activeTab;
 }
 
+let settingsRefreshSeq = 0;
+
+export function refreshPromptSuggestions() {
+  const read = ++settingsRefreshSeq;
+  void ipc.getAppSettings().then((settings) => {
+    if (read === settingsRefreshSeq) setPromptSuggestionsEnabled(settings.promptSuggestions === true);
+  }).catch((error) => {
+    if (read === settingsRefreshSeq) setPromptSuggestionsEnabled(false);
+    console.error("读取下一句建议设置失败", error);
+  });
+}
+
 function applySettings(
   { set, get }: SessionDeps,
   settings: AppSettings | null,
@@ -363,6 +376,7 @@ export class SessionCatalog {
     const changedPlans = new Set<string>();
     const finishTracking = this.subscribe(changedPlans);
     const request = nextCatalogRevision();
+    const initialSettingsRead = ++settingsRefreshSeq;
     const [workspaces, initialSessions, archivedSessions, initialEngines, settings, pendingPlans] = await Promise.all([
       ipc.listWorkspaces().catch(() => [] as Workspace[]),
       ipc.listSessions().catch(() => [] as SessionMeta[]),
@@ -399,6 +413,9 @@ export class SessionCatalog {
     ensureUsableEngine(get, engines);
     const activeTab = restoreTabs(set, workspaces, sessions, allSessions);
     this.restoring = null;
+    if (settings && initialSettingsRead === settingsRefreshSeq) {
+      setPromptSuggestionsEnabled(settings.promptSuggestions === true);
+    }
     applySettings(this.deps, settings, thinkingAutoRevision, thinkingDefaultRevision);
     await Promise.resolve(ipc.getCliConfig?.())
       .then((config) => {
@@ -442,6 +459,7 @@ export class SessionCatalog {
     for (const session of archivedSessions) {
       const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
       cancelRefreshCheck(key);
+      clearSessionSuggestion(key);
       if (!get().archivedSessionKeys[key]) forgetClosedTab(key);
       clearScopedContributions(set, session.engine, session.sessionId, session.workspacePath);
       const tab = get().openTabs.find((candidate) =>

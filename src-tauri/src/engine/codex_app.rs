@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as TokioMutex;
@@ -127,6 +127,22 @@ enum Handled {
     Ended,
 }
 
+// Prediction shares framing and cancellation with chat but cannot open
+// approvals, mutate the settled turn or deliver new chat notifications.
+enum PumpTarget<'a> {
+    Chat(&'a TurnCore, &'a mut TurnState, &'a mut TurnView),
+    Prediction(&'a mut (dyn FnMut(&Value) -> Handled + Send)),
+}
+
+impl PumpTarget<'_> {
+    fn handle(&mut self, value: &Value) -> Handled {
+        match self {
+            Self::Chat(core, state, view) => notifications::route(core, state, view, value),
+            Self::Prediction(receive) => receive(value),
+        }
+    }
+}
+
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
@@ -138,6 +154,7 @@ struct TurnView {
     streamed_reasoning: Option<String>,
     /// Turn id from the start reply or an earlier `turn/started` notification.
     turn_id: Option<String>,
+    prediction_eligible: bool,
     /// The thread this run drives, set once `thread/start`/`thread/resume`
     /// answers. Sub-agents the turn spawns are threads of their own on the
     /// same app-server; see [`notifications::is_foreign_thread`].
@@ -409,7 +426,7 @@ async fn handshake_and_turn(
     killed: &Arc<AtomicBool>,
     decision: Option<&DecisionCheck>,
 ) -> Result<(), String> {
-    let Some(started) = handshake_and_start(
+    let started = handshake_and_start(
         server,
         core,
         state,
@@ -419,11 +436,178 @@ async fn handshake_and_turn(
         decision,
         PROMPT_TIMEOUT,
     )
-    .await?
-    else {
+    .await?;
+    // 快速回合可能在启动回执前就已结束。两条路径都从同一组已校验的通知取归属。
+    if let Some(started) = started {
+        pump_turn_to_end(server, core, state, view, &started, killed).await?;
+    }
+    // No approval decisions can be consumed by the prediction pump.
+    view.approvals.take();
+    if !core.prompt_suggestions
+        || !view.prediction_eligible
+        || state.saw_error
+        || killed.load(Ordering::SeqCst)
+    {
+        return Ok(());
+    }
+    let (Some(thread), Some(turn)) = (view.thread_id.as_deref(), view.turn_id.as_deref()) else {
         return Ok(());
     };
-    pump_turn_to_end(server, core, state, view, &started, killed).await
+    if core.complete_for_prediction(state, view.last_usage.clone(), killed) {
+        let text = request_prediction(
+            server,
+            thread,
+            turn,
+            killed,
+            super::prompt_suggestions::enabled,
+        )
+        .await;
+        core.dispatch_event(
+            state,
+            EngineEvent::PromptSuggestion {
+                text,
+                session_id: None,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// 预测辅助阶段不授予任何权限；若服务端发来带 id 的 JSON-RPC 请求，
+/// 按既有拒绝/空应答契约立即回复，避免 app-server 阻塞到预测超时。
+fn settle_prediction_request(value: &Value) -> Handled {
+    match (value.get("method").and_then(Value::as_str), value.get("id")) {
+        (Some(method), Some(id)) if !id.is_null() => {
+            notifications::decline_server_request(method, id)
+        }
+        _ => Handled::Ignore,
+    }
+}
+
+/// 请求失败 / 旧 CLI 不支持时只结束辅助阶段，不改变已完成回合。
+async fn request_prediction(
+    server: &mut AppServer,
+    thread: &str,
+    turn: &str,
+    killed: &Arc<AtomicBool>,
+    enabled: impl Fn() -> bool,
+) -> Option<String> {
+    // 总预算包括请求、拒绝应答写入和采样回退，避免对端不再读 stdin 时卡住。
+    let deadline = Instant::now() + super::prompt_suggestions::TIMEOUT;
+    let prediction = predict_until(server, thread, turn, killed, deadline, enabled);
+    let text = tokio::time::timeout_at(deadline, prediction).await.ok()??;
+    (!killed.load(Ordering::SeqCst)).then_some(text)
+}
+
+async fn predict_until(
+    server: &mut AppServer,
+    thread: &str,
+    turn: &str,
+    killed: &AtomicBool,
+    deadline: Instant,
+    enabled: impl Fn() -> bool,
+) -> Option<String> {
+    // 启动时的设置只决定本轮是否有资格。回复途中、等待 RPC 时都可能关闭预测。
+    if !enabled() || killed.load(Ordering::SeqCst) {
+        return None;
+    }
+    let key = server
+        .request_checked(
+            "thread/prediction/request",
+            json!({"threadId": thread, "sourceTurnId": turn}),
+            Some(killed),
+        )
+        .await
+        .ok()?;
+    let mut result = None;
+    let mut receive = |value: &Value| {
+        if let Some(text) = super::prompt_suggestions::codex_result(value, thread, turn) {
+            result = Some(text);
+            Handled::Ignore
+        } else {
+            settle_prediction_request(value)
+        }
+    };
+    match server
+        .pump_to(
+            "prompt prediction",
+            Expect::Reply(&key),
+            Some(deadline),
+            killed,
+            None,
+            PumpTarget::Prediction(&mut receive),
+        )
+        .await
+    {
+        // 0.175.0 已声明该方法但返回 -32601；只在能力缺失时回退，不对模型错误重试。
+        Err(error) if error.starts_with("rpc:-32601:") && enabled() => {
+            return request_prediction_sample(server, thread, turn, killed, deadline).await;
+        }
+        Err(_) => return None,
+        Ok(_) => {}
+    }
+    if result.is_none() {
+        let mut receive = |value: &Value| {
+            if let Some(text) = super::prompt_suggestions::codex_result(value, thread, turn) {
+                result = Some(text);
+                Handled::Ended
+            } else {
+                settle_prediction_request(value)
+            }
+        };
+        server
+            .pump_to(
+                "prompt prediction",
+                Expect::Turn,
+                Some(deadline),
+                killed,
+                None,
+                PumpTarget::Prediction(&mut receive),
+            )
+            .await
+            .ok()?;
+    }
+    result.flatten()
+}
+
+/// 原生采样在临时历史副本上捕获响应，Core 尚未执行任何工具就截获结果。
+/// 核对 0.175.0 的 app-server/src/thread_sample.rs：工具输出返回无文本，不触发执行。
+async fn request_prediction_sample(
+    server: &mut AppServer,
+    thread: &str,
+    turn: &str,
+    killed: &AtomicBool,
+    deadline: Instant,
+) -> Option<String> {
+    if killed.load(Ordering::SeqCst) {
+        return None;
+    }
+    let params = json!({
+        "threadId": thread, "expectedTurnId": turn, "disableMcp": true, "interruptOnCancel": true,
+        "prompt": "Predict the short next message the user would naturally type in this conversation. Use the user's language. Output only that user message, without quotes, labels, explanations, or tool calls. Do not invent new goals. If there is no clear useful follow-up, output nothing.",
+        "stream": false,
+    });
+    let key = server
+        .request_checked("thread/sample", params, Some(killed))
+        .await
+        .ok()?;
+    match server
+        .pump_to(
+            "prompt sample",
+            Expect::Reply(&key),
+            Some(deadline),
+            killed,
+            None,
+            PumpTarget::Prediction(&mut settle_prediction_request),
+        )
+        .await
+    {
+        Ok(Some(result)) if result.get("sourceTurnId").and_then(Value::as_str) == Some(turn) => {
+            super::prompt_suggestions::normalize(result.get("text").and_then(Value::as_str))
+        }
+        // 包括旧 CLI 不支持、非文本输出、源回合变更或渠道错误：都不影响聊天终态。
+        _ => None,
+    }
 }
 
 /// The turn a Stop may interrupt. For compaction only the thread is known

@@ -46,7 +46,7 @@ export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt) {
     const tab = queueTab(deps, key);
     if (!tab) return false;
     // beginTurn removes this item only once it accepts the optimistic row.
-    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, item);
+    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse, sendSource: item.sendSource }, item);
   };
 }
 
@@ -144,6 +144,7 @@ export function createQueueActions(
                   text,
                   images,
                   queuedAt: Date.now(),
+                  sendSource: options?.sendSource,
                   computerUse: options?.computerUse === true,
                 },
               ],

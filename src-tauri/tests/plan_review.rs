@@ -145,6 +145,7 @@ async fn plan_requests_fail_closed_for_unproven_engines() {
             None,
             None,
             None,
+            None, // send_source
         )
         .await;
         let Err(message) = result else {

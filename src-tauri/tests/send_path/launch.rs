@@ -171,6 +171,7 @@ async fn send_message_streams_events_end_to_end() {
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .expect("send_message must succeed");
@@ -294,6 +295,7 @@ sleep 60
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -443,6 +445,7 @@ async fn blocked_send(
         Some(run.into()),
         None,
         None,
+        None, // send_source
     )
     .await
 }

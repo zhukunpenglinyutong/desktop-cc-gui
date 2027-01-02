@@ -1,3 +1,4 @@
+import { bindPromptSuggestionRun, migratePromptSuggestionRun } from "../prompt-suggestions";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import { rememberSelection } from "./selection-persistence";
 import { persistTabs, sessionKey } from "./persistence";
@@ -44,6 +45,9 @@ function bindAcknowledgement(
   // Rekey the pre-registered lifecycle to the real run id (a no-op when an
   // early event already bound it) and adopt the native session id.
   events.bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
+  // The real run may already have arrived through `turn_resumed`; bind by
+  // session key as well so that order cannot strand the placeholder state.
+  bindPromptSuggestionRun(hookRunId, result.runId, turn.key);
   settleLaunch(result.sessionId ?? tab.sessionId);
   // Older backends choose their own id. Retire the provisional route.
   if (result.runId !== hookRunId) {
@@ -154,6 +158,7 @@ function adoptNativeSession(
   // The pending key might already belong to another tab after eviction.
   if (!evictedPending) migratePendingStream(key, newKey);
   if (!settled) void events.reapOrphanedRuns(set, routeRun(runId, newKey));
+  migratePromptSuggestionRun(runId, newKey);
   // Whether this set is the one that hands the active tab its native
   // id: when the session event beat this response, onSession already
   // adopted it and announced the activation.

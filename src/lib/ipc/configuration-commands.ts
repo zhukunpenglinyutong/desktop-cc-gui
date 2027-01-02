@@ -1,3 +1,4 @@
+import { APP_SETTINGS_CHANGED_EVENT, WEB_BRIDGE_RECONNECTED_EVENT } from "../settings-events";
 import { invoke, isWeb, listen } from "../transport";
 import { invokePersisted } from "./persistence";
 import type {
@@ -15,12 +16,23 @@ function desktopPermission<T = boolean>(key: string, command: string, args?: Rec
 // Shared in-flight/cached app-settings promise: startup, the settings page
 // and the chat store all read the same settings, so fetch once.
 let settingsPromise: Promise<AppSettings> | null = null;
-// Backend writes that bypass update_app_settings (pet scale / position /
-// visibility) broadcast this event; drop the shared cache in every window so
-// a later read-modify-write save cannot resurrect the pre-write values.
+// Every persisted settings change broadcasts this event; drop the shared cache
+// and notify in-window subscribers (prompt-suggestion cache, open settings UI)
+// so a later read-modify-write cannot resurrect pre-write values.
 void listen("settings://changed", () => {
   settingsPromise = null;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+  }
 });
+// The Web socket may have been down while the desktop persisted settings. A
+// reconnect is the browser's first chance to learn about that offline change.
+if (isWeb && typeof window !== "undefined") {
+  window.addEventListener(WEB_BRIDGE_RECONNECTED_EVENT, () => {
+    settingsPromise = null;
+    window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+  });
+}
 // Cold-start DSH autostart finishes asynchronously after the window mounts;
 // bridge the backend event onto the DOM event that useEngineModels listens to.
 void listen<boolean>("dsh-host://changed", (event) => {
@@ -44,14 +56,21 @@ export async function afterSettingsWrite<T>(write: Promise<T>): Promise<T> {
 }
 
 function fetchAppSettings(): Promise<AppSettings> {
-  if (settingsPromise) return settingsPromise;
-  const request = invoke<AppSettings>("get_app_settings").catch((error) => {
-    // A failed older read must not evict a newer in-flight or fulfilled refresh.
-    if (settingsPromise === request) settingsPromise = null;
-    throw error;
-  });
-  settingsPromise = request;
-  return request;
+  return settingsPromise ?? fetchLatestAppSettings();
+}
+
+/** Initial reads and refreshes share one ordered chain. A superseded read
+ * follows the newer wrapped promise, even if that read is superseded too. */
+function fetchLatestAppSettings(): Promise<AppSettings> {
+  const read: Promise<AppSettings> = invoke<AppSettings>("get_app_settings").then(
+    (value) => settingsPromise === read ? value : fetchAppSettings(),
+    (error) => {
+      if (settingsPromise === read) settingsPromise = null;
+      throw error;
+    },
+  );
+  settingsPromise = read;
+  return read;
 }
 
 export const configurationCommands = {
@@ -127,6 +146,8 @@ export const configurationCommands = {
   },
   updateAppSettings: (settings: AppSettings, accessEdit?: "pairing" | "relayTarget") =>
     afterSettingsWrite(invoke<void>("update_app_settings", { settings, accessEdit })),
+  setPromptSuggestions: (enabled: boolean) =>
+    afterSettingsWrite(invoke<void>("set_prompt_suggestions", { enabled })),
   listPets: () => invoke<PetSummary[]>("pet_list"),
   /** Raw bytes of an uploaded font file, base64-encoded (设置 → 外观): the
    *  webview cannot read the native dialog's file itself. */

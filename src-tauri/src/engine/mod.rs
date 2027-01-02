@@ -48,6 +48,7 @@ pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
 pub mod plan_review;
+mod prompt_suggestions;
 pub mod qoder;
 mod qoder_session;
 mod reader;
@@ -111,7 +112,9 @@ use discovery::resolved_engine_bin;
 #[cfg(test)]
 use launch::{ensure_plan_approval, honors_native_compact, workspace_extensions_for_launch};
 #[cfg(test)]
-use send::{deliver_to_idle_followup, reserve_chat_run, rollout_budget_session};
+use send::{
+    deliver_to_idle_followup, followup_prompt_suggestions, reserve_chat_run, rollout_budget_session,
+};
 
 /// CLI binary name behind an engine id, when they differ: qoder's engine ids
 /// name the product/distribution, but only the `qodercli*` binaries speak
@@ -443,6 +446,7 @@ pub async fn send_message(
     run_id: Option<String>,
     computer_use: Option<bool>,
     memory_bot: Option<String>,
+    send_source: Option<String>,
 ) -> Result<SendResult, String> {
     send_message_inner(
         &state,
@@ -460,6 +464,7 @@ pub async fn send_message(
         run_id,
         computer_use,
         memory_bot,
+        send_source,
     )
     .await
 }
@@ -484,6 +489,7 @@ pub async fn send_message_inner(
     run_id: Option<String>,
     computer_use: Option<bool>,
     memory_bot: Option<String>,
+    send_source: Option<String>,
 ) -> Result<SendResult, String> {
     send_message_inner_with_sink(
         state,
@@ -504,6 +510,7 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        prompt_suggestions::user_chat(send_source.as_deref(), native_compact),
     )
     .await
 }

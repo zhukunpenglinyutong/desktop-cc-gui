@@ -10,6 +10,7 @@ use tokio::sync::{oneshot, Mutex as TokioMutex};
 
 mod editing;
 mod parked;
+mod predictions;
 mod replies;
 mod stop;
 
@@ -76,6 +77,18 @@ pub(crate) struct AwaitingFollowup {
     session_id: String,
     pub run_id: String,
     pub prefs: FollowupPrefs,
+    /// Whether the live process was initialized with Claude prediction
+    /// capability. A reused process cannot take new launch flags, so a turn
+    /// is allowed to receive suggestions only when both this capability and
+    /// the current send's per-turn gate are true.
+    pub prompt_suggestions: bool,
+}
+
+/// 已完成、只等待预测的本应用子进程，附带会话 id 以便同会话新发送或按会话停止时清理。
+struct ParkedPrediction {
+    entry: ChildEntry,
+    engine: String,
+    session_id: Option<String>,
 }
 
 struct ParkedTurn {
@@ -83,7 +96,14 @@ struct ParkedTurn {
     input: Option<oneshot::Sender<FollowupRequest>>,
 }
 
+#[derive(Default)]
+struct PredictionGate {
+    generation: u64,
+    allowed: HashSet<String>,
+}
+
 pub(crate) struct FollowupRequest {
+    pub prediction_generation: Option<u64>,
     pub run_id: String,
     pub payload: Option<String>,
     pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
@@ -104,6 +124,11 @@ pub struct ProcessRegistry(
     /// CodeBuddy children between turns, excluded from active-run accounting.
     pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
+    /// 已完成、只等待预测的本应用子进程；不占聊天并发槽，不保留会话别名。
+    Mutex<HashMap<String, ParkedPrediction>>,
+    /// Claude / Codex 当前回合允许转发预测的 run id；关闭开关时整体清空，
+    /// 活跃回复因此不会被杀，但 Done 后不会再停靠等待或转发迟到建议。
+    Mutex<PredictionGate>,
 );
 
 pub(crate) struct ToolPermissionDecision {
@@ -128,7 +153,11 @@ pub(crate) fn active_run_count(map: &HashMap<String, ChildEntry>) -> usize {
 impl ProcessRegistry {
     /// Clone the entry registered under `key` (run id or session id).
     pub(crate) fn get(&self, key: &str) -> Option<ChildEntry> {
-        self.0.lock().ok().and_then(|map| map.get(key).cloned())
+        self.0
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).cloned())
+            .or_else(|| self.prediction(key))
     }
 
     /// Number of in-flight runs, ignoring the run-id/session-id alias
@@ -183,8 +212,9 @@ impl ProcessRegistry {
         let map = self.0.lock().ok()?;
         map.get(run_id)
             .or_else(|| session.and_then(|key| map.get(key)))
-            .filter(|entry| entry.pid == pid && entry.run_id == run_id)
             .cloned()
+            .filter(|entry| entry.pid == pid && entry.run_id == run_id)
+            .or_else(|| self.prediction(run_id).filter(|entry| entry.pid == pid))
     }
 
     #[cfg(test)]
@@ -266,10 +296,22 @@ impl ProcessRegistry {
     /// that lost its session key to nothing must not evict another run's
     /// entry that now lives under that key.
     pub(crate) fn remove_if_pid(&self, key: &str, pid: u32) {
+        let mut removed_run = None;
+        if let Ok(mut predictions) = self.6.lock() {
+            if predictions.get(key).map(|parked| parked.entry.pid) == Some(pid) {
+                predictions.remove(key);
+                removed_run = Some(key.to_string());
+            }
+        }
         if let Ok(mut map) = self.0.lock() {
             if map.get(key).map(|entry| entry.pid) == Some(pid) {
-                map.remove(key);
+                if let Some(entry) = map.remove(key) {
+                    removed_run = Some(entry.run_id);
+                }
             }
+        }
+        if let Some(run_id) = removed_run {
+            self.prune_prompt_suggestions_gate(&run_id);
         }
     }
     /// Backstop for the abort path in `kill`: an aborted reader never
@@ -279,9 +321,15 @@ impl ProcessRegistry {
     /// retry that reused the run id, or an OS-recycled pid, must not evict
     /// the live successor.
     pub(crate) fn remove_run_if_pid(&self, run_id: &str, pid: u32) {
+        if let Ok(mut predictions) = self.6.lock() {
+            if predictions.get(run_id).map(|parked| parked.entry.pid) == Some(pid) {
+                predictions.remove(run_id);
+            }
+        }
         if let Ok(mut map) = self.0.lock() {
             map.retain(|_, entry| entry.run_id != run_id || entry.pid != pid);
         }
+        self.prune_prompt_suggestions_gate(run_id);
     }
 }
 /// Synthetic registry identity for virtual (host-stream) runs: they own no

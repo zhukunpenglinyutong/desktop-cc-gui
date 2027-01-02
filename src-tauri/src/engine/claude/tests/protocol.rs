@@ -94,6 +94,21 @@ fn init_event_reports_advertised_slash_commands() {
 }
 
 #[test]
+fn only_a_rejected_prediction_initialize_disables_suggestions() {
+    let engine = ClaudeEngine::new();
+    let id = crate::engine::prompt_suggestions::CLAUDE_INIT_REQUEST_ID;
+    for (request_id, subtype) in [(id, "success"), ("unrelated", "error")] {
+        let mut events = Vec::new();
+        engine.parse_line(&serde_json::json!({
+                "type": "control_response", "response": { "request_id": request_id, "subtype": subtype }
+            }).to_string(), &mut events);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PromptSuggestionInitRejected)));
+    }
+}
+
+#[test]
 fn subagent_stream_does_not_change_parent_tool_state() {
     use serde_json::json;
     let engine = ClaudeEngine::new();

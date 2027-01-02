@@ -315,6 +315,7 @@ fn keep_desktop_owned_settings(
     incoming.web_access_port = current.web_access_port;
     incoming.web_access_token = current.web_access_token.clone();
     incoming.analytics_enabled = current.analytics_enabled;
+    incoming.prompt_suggestions = current.prompt_suggestions;
     crate::settings::discard_legacy_extension_settings(&mut incoming);
     incoming
 }

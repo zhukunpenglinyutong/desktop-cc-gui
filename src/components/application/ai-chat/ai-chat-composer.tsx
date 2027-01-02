@@ -128,9 +128,11 @@ export interface ComposerProps {
    *  a missing prerequisite, so the field stops advertising an Enter that is
    *  swallowed in that state. */
   placeholder?: string;
+  promptSuggestion?: string | null;
+  onDismissPromptSuggestion?: () => void;
 }
 
-function useComposerField(onValueChange: ComposerProps["onValueChange"]) {
+function useComposerField({ onValueChange, onDismissPromptSuggestion }: ComposerProps) {
   const editableRef = useRef<HTMLDivElement>(null);
   // Track active IME composition synchronously; ComposerEditable also checks
   // keyCode 229 for WebKit's candidate-confirming Enter after compositionend.
@@ -150,14 +152,14 @@ function useComposerField(onValueChange: ComposerProps["onValueChange"]) {
     const text = extractText(el);
     if (text === "" && el.innerHTML !== "") el.innerHTML = "";
     lastEmittedRef.current = text;
+    if (text) onDismissPromptSuggestion?.();
     onValueChange?.(text);
-  }, [onValueChange]);
+  }, [onValueChange, onDismissPromptSuggestion]);
 
   const syncTags = useCallback(() => {
     const el = editableRef.current;
     if (el && !isComposingRef.current) renderFileTags(el);
   }, []);
-
   // Replace the field's content programmatically: rebuild DOM from text and
   // put the caret at its end. Shared by the external-value sync (draft
   // restore) and by history recall / Tab accept below.
@@ -206,7 +208,7 @@ function useTagRemoval(field: ComposerField, isCollapsed: boolean) {
   }, [editableRef, emitChange, isCollapsed]);
 }
 
-function useDraftHistory(field: ComposerField, value: string | undefined, isCollapsed: boolean) {
+function useDraftHistory(field: ComposerField, { value, streaming, promptSuggestion, onDismissPromptSuggestion }: ComposerProps, isCollapsed: boolean) {
   const {
     editableRef, isComposing, isComposingRef, setIsComposing,
     setEditableText, replaceEditableText, lastEmittedRef,
@@ -214,6 +216,17 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   // Ghost-text completion from prompt history (desktop-cc-gui parity):
   // suffix is painted via data-completion-suffix and accepted with Tab.
   const completion = usePromptCompletion(isComposing ? "" : (value ?? ""));
+
+  const prediction = !isComposing && !streaming && !value ? promptSuggestion : null;
+  // 外部草稿可能早于预测到达；用户开始编辑后，本回合建议不能再复活。
+  useEffect(() => {
+    if (value) onDismissPromptSuggestion?.();
+  }, [value, onDismissPromptSuggestion]);
+  const acceptCompletion = () => {
+    if (!prediction) return completion.accept();
+    if (editableRef.current && extractText(editableRef.current) !== "") return null;
+    return prediction;
+  };
 
   // ArrowUp/ArrowDown recall of previously submitted prompts.
   const {
@@ -247,15 +260,17 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   ]);
 
   return {
-    completionSuffix: completion.suffix,
-    acceptCompletion: completion.accept,
+    completionSuffix: prediction ?? completion.suffix,
+    acceptCompletion,
+    dismissCompletion: prediction ? onDismissPromptSuggestion : undefined,
     handleHistoryKeyDown,
     resetHistoryNavigation,
   };
 }
 
-function useComposerInput({ value, onValueChange, inputRef, workspacePath }: ComposerProps) {
-  const field = useComposerField(onValueChange);
+function useComposerInput(props: ComposerProps) {
+  const { value, inputRef, workspacePath } = props;
+  const field = useComposerField(props);
   const { editableRef, isComposingRef, setIsComposing, emitChange, syncTags, lastEmittedRef } = field;
   const resize = useResizableComposer({ editableRef });
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -268,7 +283,7 @@ function useComposerInput({ value, onValueChange, inputRef, workspacePath }: Com
     emitChange,
     syncTags,
   });
-  const history = useDraftHistory(field, value, resize.isCollapsed);
+  const history = useDraftHistory(field, props, resize.isCollapsed);
   useTagRemoval(field, resize.isCollapsed);
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({

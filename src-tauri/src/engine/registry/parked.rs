@@ -9,6 +9,7 @@ impl ProcessRegistry {
         session_id: &str,
         run_id: &str,
         prefs: FollowupPrefs,
+        prompt_suggestions: bool,
     ) -> oneshot::Receiver<FollowupRequest> {
         let (sender, receiver) = oneshot::channel();
         if let Ok(mut map) = self.2.lock() {
@@ -20,6 +21,7 @@ impl ProcessRegistry {
                         session_id: session_id.to_string(),
                         run_id: run_id.to_string(),
                         prefs,
+                        prompt_suggestions,
                     }),
                 },
             );

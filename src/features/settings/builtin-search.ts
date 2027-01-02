@@ -91,6 +91,7 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
       "effort", "回复明细", "元信息", "耗时", "用量", "模型", "推理档位",
     ],
   }),
+  behavior("promptSuggestions"),
   behavior("promptHistory"),
   behavior("fileTreeHideIgnored", {
     keywords: ["gitignore", ".gitignore", "ignored", "hidden", "file tree", "忽略", "隐藏", "文件树"],

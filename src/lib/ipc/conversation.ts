@@ -351,6 +351,8 @@ export interface RunActivitySnapshot {
   nowMs: number;
 }
 
+export type ChatSendSource = "user" | "plugin" | "compact" | "autoResume";
+
 export interface SendResult {
   runId: string;
   sessionId: string | null;

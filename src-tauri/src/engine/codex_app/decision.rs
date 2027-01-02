@@ -64,6 +64,7 @@ pub(crate) async fn run_plan_decision(
     let entry = decision_entry();
 
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: Arc::clone(&state.sink),
         registry: Arc::clone(&state.processes),
         engine_id: "codex".to_string(),

@@ -50,6 +50,7 @@ echo '{"type":"result","subtype":"success","session_id":"fake-approval","permiss
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -442,6 +443,7 @@ echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();

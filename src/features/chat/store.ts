@@ -206,7 +206,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     get,
     stampActiveTab,
   });
-  const composerActions = createComposerActions({ set });
+  const composerActions = createComposerActions({ set, get });
 
   return {
     ...initialChatState(set),

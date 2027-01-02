@@ -23,6 +23,12 @@ struct FetchProviderModelsArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetPromptSuggestionsArgs {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateSettingsArgs {
     settings: crate::settings::AppSettings,
 }
@@ -51,6 +57,8 @@ routes! {
     get_app_settings => ser(crate::settings::get_app_settings()),
     set_workspace_default_engine(a: Args) =>
         ser(crate::settings::set_workspace_default_engine(app.clone(), a.workspace_id, a.engine)),
+    set_prompt_suggestions(a: SetPromptSuggestionsArgs) =>
+        ser(crate::settings::set_prompt_suggestions(app.clone(), a.enabled)),
     update_app_settings(a: UpdateSettingsArgs) =>
         ser(crate::settings::update_app_settings_merged(
             app.clone(),

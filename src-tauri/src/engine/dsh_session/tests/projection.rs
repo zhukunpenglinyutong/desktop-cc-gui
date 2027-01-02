@@ -5,6 +5,7 @@ use super::super::follow::{handle_assistant_stream, handle_session_event};
 async fn tool_messages_preserve_call_id_in_emitted_payloads() {
     let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(emitter.clone()),
         registry: Arc::new(ProcessRegistry::default()),
         engine_id: "dsh".to_string(),

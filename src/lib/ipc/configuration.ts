@@ -149,6 +149,9 @@ export interface AppSettings {
   /** 宽幕布 (设置 → 通用 → 外观): true = the chat content column fills its
    *  pane instead of the centered column (750px / 48rem by default). */
   chatWideLayout?: boolean | null;
+  /** 原生下一句预测：缺省关闭，不影响历史输入补全；只由
+   *  set_prompt_suggestions 命令写入，整份设置更新会保留磁盘值。 */
+  promptSuggestions?: boolean | null;
   /** File tree entries Git ignores (设置 → 通用 → 行为): absent/false = listed
    *  and drawn faded, true = hidden from the tree. */
   fileTreeHideIgnored?: boolean | null;

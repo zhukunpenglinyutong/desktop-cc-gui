@@ -32,6 +32,7 @@ fn test_core() -> (TurnCore, Arc<ProcessRegistry>, Arc<CollectingEmitter>) {
         },
     );
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(emitter.clone()),
         registry: Arc::clone(&registry),
         engine_id: "dsh".to_string(),

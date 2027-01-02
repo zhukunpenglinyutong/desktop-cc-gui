@@ -1,6 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
-import type { CodexForkChannel, Message } from "@/lib/ipc";
+import type { ChatSendSource, CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
 
@@ -17,6 +17,7 @@ export interface QueuedMessage {
   text: string;
   images: string[];
   queuedAt: number;
+  sendSource?: ChatSendSource;
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
   computerUse?: boolean;

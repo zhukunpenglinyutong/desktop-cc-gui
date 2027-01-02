@@ -84,7 +84,7 @@ export function createCompactContext(deps: MessagingDeps, sendPrompt: SendPrompt
 
     const { completionPromise, cancel } = watchCompaction(deps, targetKey, targetTab);
     try {
-      if (!await sendPrompt(targetTab, "/compact", [], { nativeCompact: true })) {
+      if (!await sendPrompt(targetTab, "/compact", [], { nativeCompact: true, sendSource: "compact" })) {
         cancel();
         clearOwnMarker();
         return;

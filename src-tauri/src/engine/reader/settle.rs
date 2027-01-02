@@ -15,6 +15,10 @@ pub(super) async fn finish_process(
         }
     }
 
+    // stdout 提前关闭后不再轮询预测计时器；不能带着打开的 stdin 等待 CLI 退出。
+    if state.prompt_suggestion_deadline.is_some() && !exit_seen {
+        ctx.core.expire_prompt_suggestion(&mut state);
+    }
     // Wait for exit
     let status = {
         let mut guard = ctx.child.lock().await;
@@ -84,8 +88,11 @@ fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::proc
         .lock()
         .map(|g| redact_secrets(g.trim()))
         .unwrap_or_default();
+    let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
     let failed = status.map(|s| !s.success()).unwrap_or(true);
-    if failed && !state.saw_error && !stderr_tail.is_empty() {
+    let post_done_cleanup_kill = state.saw_done
+        && (state.prompt_suggestion_expired || (killed && ctx.core.prompt_suggestions));
+    if failed && !state.saw_error && !post_done_cleanup_kill && !stderr_tail.is_empty() {
         state.push(
             &ctx.core.sink,
             &ctx.core.run_id,
@@ -96,7 +103,6 @@ fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::proc
     }
 
     if !state.saw_done && !state.saw_error && !state.awaiting_followup {
-        let killed = ctx.killed.load(std::sync::atomic::Ordering::SeqCst);
         if killed {
             // User-initiated stop: commit whatever streamed so far as a
             // normal turn end — a SIGKILL'd child is not a failure.

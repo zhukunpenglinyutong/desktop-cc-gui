@@ -1,8 +1,8 @@
 //! Single-reader NDJSON loop. Stop shares a single budget across the
 //! interrupt request, its reply and the terminal notification.
 use super::{
-    approvals, non_blank, notifications::route, AppServer, Expect, Handled, TurnStarted, TurnView,
-    CANCELLED, INTERRUPT_ID_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT, PROVIDER_MISSING,
+    approvals, non_blank, AppServer, Expect, Handled, PumpTarget, TurnStarted, TurnView, CANCELLED,
+    INTERRUPT_ID_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT, PROVIDER_MISSING,
 };
 use crate::engine::qoder_session::{encode_ndjson, jsonrpc_id_key, jsonrpc_request, KILL_POLL};
 use crate::engine::{read_line_capped, LineRead, TurnCore, TurnState, MAX_LINE_BYTES};
@@ -129,17 +129,38 @@ impl AppServer {
         expect: Expect<'_>,
         deadline: impl Into<Option<Instant>>,
         killed: &AtomicBool,
-        mut interrupt: Option<&mut TurnStarted>,
+        interrupt: Option<&mut TurnStarted>,
         (core, state, view): (&TurnCore, &mut TurnState, &mut TurnView),
     ) -> Result<Option<Value>, String> {
+        self.pump_to(
+            label,
+            expect,
+            deadline.into(),
+            killed,
+            interrupt,
+            PumpTarget::Chat(core, state, view),
+        )
+        .await
+    }
+
+    pub(super) async fn pump_to(
+        &mut self,
+        label: &str,
+        expect: Expect<'_>,
+        deadline: Option<Instant>,
+        killed: &AtomicBool,
+        mut interrupt: Option<&mut TurnStarted>,
+        mut receiver: PumpTarget<'_>,
+    ) -> Result<Option<Value>, String> {
         let mut stop = StopWindow::default();
-        let deadline: Option<Instant> = deadline.into();
         loop {
             let mut wait_until = deadline;
             if killed.load(Ordering::SeqCst) {
                 // Stop accepting decisions immediately, even while waiting for
                 // the interrupt acknowledgement. Settle expires the cards.
-                view.approvals.take();
+                if let PumpTarget::Chat(_, _, view) = &mut receiver {
+                    view.approvals.take();
+                }
 
                 wait_until = Some(
                     stop.poll_deadline(self, deadline, interrupt.as_deref())
@@ -158,7 +179,7 @@ impl AppServer {
             }
 
             let Some(value) = self
-                .read_frame(label, remaining, expect, killed, (core, state, view))
+                .read_frame(label, remaining, expect, killed, &mut receiver)
                 .await?
             else {
                 continue;
@@ -173,13 +194,16 @@ impl AppServer {
                 // Stay in this pump once Stop has begun. Returning on an ack
                 // would restart the time budget or send a second interrupt.
                 if !expected || stop.since.is_some() {
-                    let _ = route(core, state, view, &value);
+                    let _ = receiver.handle(&value);
                     continue;
                 }
 
                 return rpc_result(label, &value).map(Some);
             }
             if id.is_none() && value["method"] == "turn/started" {
+                let PumpTarget::Chat(_, _, view) = &mut receiver else {
+                    continue;
+                };
                 if let Some(target) = interrupt.as_deref_mut() {
                     // A compact turn can publish its id on either side of
                     // the empty ack. Use the same id to filter late frames.
@@ -199,7 +223,7 @@ impl AppServer {
                     );
                 }
             }
-            match route(core, state, view, &value) {
+            match receiver.handle(&value) {
                 Handled::Ended => return Ok(None),
                 // Only a request (method + id) expects a response; a
                 // notification that routed to an answer has no peer waiting.
@@ -217,7 +241,7 @@ impl AppServer {
         remaining: Option<Duration>,
         expect: Expect<'_>,
         killed: &AtomicBool,
-        (core, state, view): (&TurnCore, &mut TurnState, &mut TurnView),
+        receiver: &mut PumpTarget<'_>,
     ) -> Result<Option<Value>, String> {
         let read = timeout(
             remaining.map_or(KILL_POLL, |remaining| remaining.min(KILL_POLL)),
@@ -225,7 +249,15 @@ impl AppServer {
         );
         // A parked request blocks the server, not this pump. Keep reading
         // sibling requests, cancellations and partial lines while waiting.
-        let received = if let Some(approvals) = view.approvals.as_mut() {
+        let received = if let PumpTarget::Chat(
+            core,
+            state,
+            TurnView {
+                approvals: Some(approvals),
+                ..
+            },
+        ) = receiver
+        {
             // Expiration cannot starve under continuous output. Read any
             // buffered withdrawals or patch updates before a queued click.
             // A request arriving before turn/start is acknowledged can be

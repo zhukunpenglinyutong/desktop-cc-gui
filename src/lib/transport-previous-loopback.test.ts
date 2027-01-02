@@ -96,7 +96,7 @@ async function exercise(closeDuringDecode: boolean) {
     const address = server.address();
     expect(address.address).toBe("127.0.0.1");
     const page = new URL("http://127.0.0.1:" + address.port + "/");
-    vi.stubGlobal("window", { location: page });
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { location: page }));
     vi.stubGlobal("location", page);
     vi.stubGlobal("sessionStorage", { getItem: () => null });
 

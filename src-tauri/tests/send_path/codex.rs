@@ -67,6 +67,7 @@ async fn codex_wsl_manual_resume_sets_fast_on_the_remote_turn() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();

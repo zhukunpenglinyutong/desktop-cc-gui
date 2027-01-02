@@ -10,6 +10,7 @@ async fn streams_a_live_host_turn() {
     let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
     let sink = EventSink::new(emitter.clone());
     let core = TurnCore {
+        prompt_suggestions: false,
         sink,
         registry: Arc::new(ProcessRegistry::default()),
         engine_id: "dsh".to_string(),
@@ -88,6 +89,7 @@ async fn resumes_session_and_streams_tool_rows() {
         async move {
             let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
             let core = TurnCore {
+                prompt_suggestions: false,
                 sink: EventSink::new(emitter.clone()),
                 registry: Arc::new(ProcessRegistry::default()),
                 engine_id: "dsh".to_string(),

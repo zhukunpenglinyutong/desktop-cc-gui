@@ -1,3 +1,4 @@
+import { migratePromptSuggestionRun } from "../prompt-suggestions";
 import { rememberSelection } from "./selection-persistence";
 import type { SessionMeta } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
@@ -282,6 +283,7 @@ export function onSession(
     lifecycle.initialSelection = undefined;
   }
   void reapOrphanedRuns(deps.set, routeRun(event.runId, announcement.newKey));
+  migratePromptSuggestionRun(event.runId, announcement.newKey);
   if (announcement.fromKey !== announcement.newKey) migrateTranscript(announcement, deps);
   if (announcement.ownsPending) adoptSessionTabs(announcement, deps);
   publishSession(announcement, deps);

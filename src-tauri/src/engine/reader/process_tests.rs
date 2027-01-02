@@ -19,6 +19,7 @@ async fn suspended_reader_drains_an_already_buffered_last_line_after_exit() {
     let stdout = child.stdout.take().unwrap();
     let mut ctx = RunContext {
         core: TurnCore {
+            prompt_suggestions: false,
             sink: event_sink::EventSink::new(Arc::new(Quiet)),
             registry: Arc::new(ProcessRegistry::default()),
             engine_id: "pi".into(),

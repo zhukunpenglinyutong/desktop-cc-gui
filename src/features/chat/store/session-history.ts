@@ -1,3 +1,4 @@
+import { captureSuggestionOwner, clearSessionSuggestion } from "../prompt-suggestions";
 import { dropComposerState } from "./attachments";
 import { historyRoute, matchesHistorySource, sourceConflict } from "./session-utils";
 import { joinCodexPatches } from "../codex-patches";
@@ -304,6 +305,7 @@ export class SessionHistory {
     const cached = state.bySession[key];
     if (cached && !matchesHistorySource(source, cached.historySource)) {
       this.status.cancelStatusRefresh(key);
+      clearSessionSuggestion(key);
       set(s => ({
         bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: source } },
         // A picker or paste may still be in progress for the old owner.
@@ -344,6 +346,7 @@ export class SessionHistory {
       return;
     }
     const reopened = get().pendingPlanReviewsByKey[key]?.find((review) => review.status === "deferred");
+    const clearPrevious = captureSuggestionOwner(key);
     const readId = ++this.historyReloadId;
     patchSession(set, key, {
       loading: true,
@@ -365,6 +368,7 @@ export class SessionHistory {
       markTranscriptRows(page.subagentHistory);
       const pending = drainPending(key);
       const liveMessages = applyPendingStream(current, pending);
+      if (!existing?.streaming) clearPrevious();
       patchSession(set, key, {
         messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
         historyReceipts: undefined,
@@ -505,6 +509,7 @@ export class SessionHistory {
         check.finish();
       }
     }
+    const clearPrevious = captureSuggestionOwner(key);
     const reload = this.beginReload(key, session, options?.onAccepted);
     if (!reload) return;
     const { snapshot, extra } = reload;
@@ -532,6 +537,7 @@ export class SessionHistory {
       const messages = pages.reverse().flat();
       const plans = await plansPromise;
       if (!unchanged()) return;
+      clearPrevious();
       this.commitReload(key, session, snapshot, messages, plans, latestUsage, before, subagentHistory);
     } catch (error) {
       if (unchanged()) set({ actionError: i18n.t("chat.sessionRefreshFailed", { error: errorText(error) }) });

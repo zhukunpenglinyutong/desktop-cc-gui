@@ -890,6 +890,16 @@ export function settingsMessages(text: Localize) {
       "Hide files and folders ignored by .gitignore (including .git); when off they are shown faded",
       ".gitignore로 무시된 파일과 폴더(.git 포함)를 숨깁니다. 끄면 흐리게 표시합니다",
     ),
+    promptSuggestions: text(
+      "下一句预测",
+      "Next prompt suggestions",
+      "다음 프롬프트 제안",
+    ),
+    promptSuggestionsDesc: text(
+      "Claude / Codex 回复完成后预测下一句；Tab 填入，Esc 忽略。需要受支持的 CLI 与渠道，可能消耗模型额度。默认关闭。若 Claude 正在执行后台任务，开启预测可能要等到下次启动 Claude 进程才生效。",
+      "Predict the next prompt after Claude / Codex finishes. Tab inserts; Esc dismisses. Requires a supported CLI and provider and may use model quota. Off by default. If Claude has background tasks, enabling suggestions may take effect when the next Claude process starts.",
+      "Claude / Codex 응답 후 다음 프롬프트를 제안합니다. Tab으로 입력, Esc로 숨김. 지원되는 CLI와 제공업체가 필요하며 모델 사용량이 발생할 수 있습니다. 기본 꺼짐. Claude가 백그라운드 작업을 실행 중이면 다음 Claude 프로세스가 시작될 때 제안 기능이 활성화될 수 있습니다.",
+    ),
     promptHistory: text("历史输入补全", "History completion", "기록 자동 완성"),
     promptHistoryDesc: text(
       "输入时按 Tab 接受历史补全建议；输入框为空时按 ↑↓ 翻阅历史",

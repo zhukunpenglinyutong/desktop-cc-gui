@@ -43,6 +43,7 @@ fn remote_settings_updates_keep_the_desktop_owned_fields() {
     current.web_access_port = Some(8765);
     current.web_access_token = Some("lan-token".into());
     current.analytics_enabled = Some(false);
+    current.prompt_suggestions = Some(false);
 
     let mut incoming = crate::settings::AppSettings::default();
     incoming.language = "en".into();
@@ -55,6 +56,7 @@ fn remote_settings_updates_keep_the_desktop_owned_fields() {
     incoming.web_access_port = Some(1);
     incoming.web_access_token = Some("attacker".into());
     incoming.analytics_enabled = Some(true);
+    incoming.prompt_suggestions = Some(true);
 
     let merged = keep_desktop_owned_settings(incoming, &current);
     assert_eq!(
@@ -73,6 +75,7 @@ fn remote_settings_updates_keep_the_desktop_owned_fields() {
     assert_eq!(merged.web_access_port, Some(8765));
     assert_eq!(merged.web_access_token.as_deref(), Some("lan-token"));
     assert_eq!(merged.analytics_enabled, Some(false));
+    assert_eq!(merged.prompt_suggestions, Some(false));
 }
 
 #[test]

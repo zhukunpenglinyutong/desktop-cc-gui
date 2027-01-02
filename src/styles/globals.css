@@ -80,7 +80,7 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
-.composer-editable:empty::before {
+.composer-editable:empty:not([data-completion-suffix])::before {
   content: attr(data-placeholder);
   color: var(--color-text-tertiary);
   pointer-events: none;

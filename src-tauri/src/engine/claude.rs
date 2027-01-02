@@ -356,6 +356,34 @@ impl ClaudeEngine {
             "assistant" => self.on_assistant(&value, out),
             "user" => self.on_user(&value, out),
             "result" => self.on_result(&value, out),
+            "prompt_suggestion" => {
+                let session_id = match value.get("session_id") {
+                    None => None,
+                    Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+                    Some(_) => return,
+                };
+                out.push(EngineEvent::PromptSuggestion {
+                    text: super::prompt_suggestions::normalize(
+                        value.get("suggestion").and_then(Value::as_str),
+                    ),
+                    session_id,
+                });
+            }
+            "control_response" => {
+                let response = value.get("response");
+                let is_init = response
+                    .and_then(|r| r.get("request_id"))
+                    .and_then(Value::as_str)
+                    == Some(super::prompt_suggestions::CLAUDE_INIT_REQUEST_ID);
+                if is_init
+                    && response
+                        .and_then(|r| r.get("subtype"))
+                        .and_then(Value::as_str)
+                        != Some("success")
+                {
+                    out.push(EngineEvent::PromptSuggestionInitRejected);
+                }
+            }
             "control_request" => messages::on_control_request(&value, out),
             "control_cancel_request" => {
                 if let Some(request_id) = value.get("request_id").and_then(Value::as_str) {

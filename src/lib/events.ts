@@ -23,6 +23,7 @@ export interface EngineEventPayload {
     | "plan_draft"
     | "plan_review"
     | "plan_review_settled"
+    | "prompt_suggestion"
     | "done"
     | "model"
     | "effort"

@@ -111,6 +111,9 @@ pub struct AppSettings {
     /// update that leaves it unset keeps the stored choice.
     #[serde(default)]
     pub analytics_enabled: Option<bool>,
+    /// 原生下一句预测，缺省关闭；仅用于用户主动发送的聊天回合。
+    #[serde(default)]
+    pub prompt_suggestions: Option<bool>,
     /// Max sessions shown per workspace in the sidebar before collapsing
     /// behind a "show more" row.
     #[serde(default = "default_sidebar_thread_limit")]
@@ -424,6 +427,7 @@ impl Default for AppSettings {
             web_access_port: None,
             web_access_token: None,
             analytics_enabled: None,
+            prompt_suggestions: None,
             language: default_language(),
             default_models: HashMap::new(),
             custom_models: HashMap::new(),

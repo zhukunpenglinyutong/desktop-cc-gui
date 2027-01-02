@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { setPromptSuggestionsEnabled } from "@/features/chat/prompt-suggestions";
+import { APP_SETTINGS_CHANGED_EVENT } from "@/lib/settings-events";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -53,21 +55,78 @@ function useGeneralPersistence() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [promptSuggestionsBusy, setPromptSuggestionsBusy] = useState(false);
+  // Reconnect/settings notifications can overlap. Only the newest read may
+  // touch the switch and the chat suggestion cache.
+  const settingsReadRef = useRef(0);
+
   useEffect(() => {
-    let cancelled = false;
+    const initial = ++settingsReadRef.current;
     readEditorSettings()
       .then((s) => {
-        if (cancelled) return;
+        if (initial !== settingsReadRef.current) return;
         setSettings(s);
         applyTheme(s.theme);
+        setPromptSuggestionsEnabled(s.promptSuggestions === true);
       })
       .catch((e) => {
-        if (!cancelled) setError(String(e));
+        if (initial === settingsReadRef.current) setError(String(e));
       });
+
+    // IPC invalidates before dispatch. A refresh can finish before the page
+    // has its first snapshot. Once mounted, preserve unrelated local edits.
+    const onSettingsChanged = () => {
+      const read = ++settingsReadRef.current;
+      void ipc
+        .getAppSettings()
+        .then((latest) => {
+          if (read !== settingsReadRef.current) return;
+          setSettings((current) =>
+            current ? { ...current, promptSuggestions: latest.promptSuggestions } : latest,
+          );
+          setPromptSuggestionsEnabled(latest.promptSuggestions === true);
+        })
+        .catch((e) => {
+          if (read === settingsReadRef.current) setError(String(e));
+        });
+    };
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
     return () => {
-      cancelled = true;
+      ++settingsReadRef.current;
+      window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
     };
   }, []);
+
+  const onPromptSuggestionsChange = async (value: boolean) => {
+    if (!settings || promptSuggestionsBusy) return;
+    const previous = settings.promptSuggestions;
+    const write = ++settingsReadRef.current;
+    setPromptSuggestionsBusy(true);
+    setSettings({ ...settings, promptSuggestions: value });
+    try {
+      await ipc.setPromptSuggestions(value);
+      if (write === settingsReadRef.current) setPromptSuggestionsEnabled(value);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+      // 命令可能在写盘成功后才因其它设置校验返回警告；按磁盘实际值同步，
+      // 既不让界面停在假状态，也不吞掉原始错误。
+      const read = ++settingsReadRef.current;
+      try {
+        const actual = await ipc.refreshAppSettings();
+        if (read !== settingsReadRef.current) return;
+        setPromptSuggestionsEnabled(actual.promptSuggestions === true);
+        setSettings((current) => current && { ...current, promptSuggestions: actual.promptSuggestions });
+      } catch (readError) {
+        if (read !== settingsReadRef.current) return;
+        setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
+        setPromptSuggestionsEnabled(previous === true);
+        setError([String(e), String(readError)].join("\n"));
+      }
+    } finally {
+      setPromptSuggestionsBusy(false);
+    }
+  };
 
   // "system" theme follows the OS via a listener bound at the app root
   // (App.tsx → bindSystemThemeSync), so it works without opening Settings.
@@ -116,7 +175,7 @@ function useGeneralPersistence() {
     });
   };
 
-  return { settings, error, setSettings, setError, save };
+  return { settings, error, setSettings, setError, save, onPromptSuggestionsChange, promptSuggestionsBusy };
 }
 
 type GeneralPersistence = ReturnType<typeof useGeneralPersistence>;
@@ -350,7 +409,11 @@ export function useGeneralSettings() {
     settings: persistence.settings,
     error: persistence.error,
     appearance: { ...windowAppearance, ...threads, ...fonts },
-    behavior: behaviorActions(persistence),
+    behavior: {
+      ...behaviorActions(persistence),
+      onPromptSuggestionsChange: persistence.onPromptSuggestionsChange,
+      promptSuggestionsBusy: persistence.promptSuggestionsBusy,
+    },
   };
 }
 

@@ -25,11 +25,16 @@ impl TurnCore {
     }
 
     pub(super) fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
+        let prediction_event = matches!(
+            event,
+            EngineEvent::PromptSuggestion { .. } | EngineEvent::PromptSuggestionInitRejected
+        );
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
         // revive a settled run. Late identity announcements and card settlements
         // still belong to this turn and must reach attached clients.
         if (state.saw_done || state.saw_error)
+            && !(prediction_event && state.saw_done && !state.saw_error)
             && !matches!(
                 event,
                 EngineEvent::SessionId(_)
@@ -44,7 +49,9 @@ impl TurnCore {
         }
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
-        crate::engine::activity::observe(&self.run_id, &self.engine_id, &event);
+        if !prediction_event {
+            crate::engine::activity::observe(&self.run_id, &self.engine_id, &event);
+        }
         // The CLI's follow-up turn (after a background task) streams under a
         // run the UI already settled: tell it to reopen the run first.
         if state.awaiting_followup
@@ -68,6 +75,45 @@ impl TurnCore {
             self.registry.clear_awaiting_followup(&self.run_id);
         }
         match event {
+            EngineEvent::PromptSuggestionInitRejected => {
+                state.prediction_init_rejected = true;
+                self.dispatch_event(
+                    state,
+                    EngineEvent::PromptSuggestion {
+                        text: None,
+                        session_id: None,
+                    },
+                );
+            }
+            EngineEvent::PromptSuggestion { text, session_id } => {
+                // 旧 CLI 可能不带来源。明确的来源必须与当前会话一致，不能抢占唯一名额。
+                if session_id.is_some() && session_id != state.native_session_id {
+                    return;
+                }
+                if !state.saw_done && !state.saw_error && text.is_none() {
+                    state.prompt_suggestion_disabled = true;
+                } else if self.prompt_suggestions_active()
+                    && state.saw_done
+                    && !state.saw_error
+                    && !state.prompt_suggestion_disabled
+                    && !state.prompt_suggestion_received
+                    && self.registry.prediction(&self.run_id).is_some_and(|entry| {
+                        !entry.killed.load(std::sync::atomic::Ordering::SeqCst)
+                    })
+                {
+                    state.prompt_suggestion_received = true;
+                    state.push(
+                        &self.sink,
+                        &self.run_id,
+                        &self.engine_id,
+                        "prompt_suggestion",
+                        serde_json::json!({ "text": text }),
+                    );
+                    if state.prompt_suggestion_deadline.take().is_some() {
+                        self.finish_claude_prediction();
+                    }
+                }
+            }
             EngineEvent::Delta(..)
             | EngineEvent::Thinking(..)
             | EngineEvent::Block { .. }
@@ -455,6 +501,10 @@ impl TurnCore {
             // the reader alive (saw_done stays false) so that turn is
             // still received; `turn_resumed` reopens the run for it.
             state.awaiting_followup = true;
+            // The CLI's self-started follow-up is not an explicit
+            // user send. Revoke this run's prediction gate now so a
+            // late suggestion cannot ride the previous user turn.
+            self.registry.activate_prediction(&self.run_id, None);
             if !keep_stdin {
                 self.park_input(state);
             }
@@ -472,7 +522,21 @@ impl TurnCore {
             // The turn is over: EOF the interactive stdin so the CLI
             // exits instead of waiting for a next message forever.
             if !keep_stdin {
-                self.registry.close_stdin(&self.run_id);
+                if self.prompt_suggestions_active()
+                    && self.engine_id == "claude"
+                    && !state.prompt_suggestion_disabled
+                    && self.registry.park_prediction(
+                        &self.engine_id,
+                        &self.run_id,
+                        state.native_session_id.as_deref(),
+                    )
+                {
+                    state.prompt_suggestion_deadline = Some(
+                        tokio::time::Instant::now() + crate::engine::prompt_suggestions::TIMEOUT,
+                    );
+                } else {
+                    self.registry.close_stdin(&self.run_id);
+                }
             }
         }
         state.push_with_gen_ms(

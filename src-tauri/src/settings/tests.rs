@@ -7,6 +7,15 @@ mod atomic;
 mod legacy_groups;
 
 #[test]
+fn prompt_suggestions_default_off_and_round_trip() {
+    let settings: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(settings.prompt_suggestions, None);
+    let settings: AppSettings = serde_json::from_str(r#"{"promptSuggestions":true}"#).unwrap();
+    assert_eq!(settings.prompt_suggestions, Some(true));
+    assert_eq!(serde_json::to_value(settings).unwrap()["promptSuggestions"], true);
+}
+
+#[test]
 fn workspace_default_engines_round_trip_and_default_empty() {
     let mut value = serde_json::to_value(AppSettings::default()).unwrap();
     let object = value.as_object_mut().unwrap();
@@ -88,6 +97,53 @@ fn full_update_without_the_analytics_choice_keeps_the_stored_one() {
     explicit.analytics_enabled = Some(true);
     preserve_dedicated_fields(&mut explicit, &stored);
     assert_eq!(explicit.analytics_enabled, Some(true));
+}
+
+#[test]
+fn full_update_requires_a_readable_settings_file() {
+    let mut incoming = AppSettings::default();
+    incoming.prompt_suggestions = Some(true);
+
+    // A normal file keeps command-owned fields and workspace defaults.
+    let mut stored = AppSettings::default();
+    stored.prompt_suggestions = Some(false);
+    stored
+        .workspace_default_engines
+        .insert("ws".into(), "claude".into());
+    let (merged, home) = merge_full_settings_for_write(incoming.clone(), Ok(stored), None).unwrap();
+    assert_eq!(merged.prompt_suggestions, Some(false));
+    assert_eq!(
+        merged
+            .workspace_default_engines
+            .get("ws")
+            .map(String::as_str),
+        Some("claude")
+    );
+    assert_eq!(home, None);
+
+    // A corrupt file aborts before the stale object can re-enable the field.
+    let error =
+        merge_full_settings_for_write(incoming, Err("parse error at settings.json:1".into()), None)
+            .unwrap_err();
+    assert!(error.starts_with("read settings:"), "{error}");
+}
+
+#[test]
+fn full_update_cannot_toggle_the_prompt_suggestion_command_field() {
+    let mut stored = AppSettings::default();
+    stored.prompt_suggestions = Some(false);
+
+    // A Web client that missed settings://changed saves an old theme with
+    // promptSuggestions: true; the dedicated command remains authoritative.
+    let mut stale = AppSettings::default();
+    stale.prompt_suggestions = Some(true);
+    preserve_dedicated_fields(&mut stale, &stored);
+    assert_eq!(stale.prompt_suggestions, Some(false));
+
+    // An absent field must not turn the switch off either.
+    let mut absent = AppSettings::default();
+    preserve_dedicated_fields(&mut absent, &stored);
+    assert_eq!(absent.prompt_suggestions, Some(false));
 }
 
 #[test]

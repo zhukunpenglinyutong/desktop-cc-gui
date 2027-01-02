@@ -36,6 +36,7 @@ pub(crate) const READER_SETTLE_GRACE: std::time::Duration = std::time::Duration:
 /// of parking on the grandchild forever (which leaked the run's registry
 /// entries — ps shows no process, yet the concurrency gate stays full).
 pub(crate) const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::from_millis(200);
+const PREDICTION_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Hard cap on one NDJSON line from an engine. Real events are kilobytes;
 /// `BufReader::lines` has no limit, so a runaway engine writing without
 /// newlines would buffer the line whole and OOM the host.
@@ -96,6 +97,15 @@ pub(crate) struct TurnState {
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
+    /// 回复已结束但允许接收预测；使用固定截止时间，不被其它输出无限延长。
+    prompt_suggestion_deadline: Option<tokio::time::Instant>,
+    prompt_suggestion_received: bool,
+    /// CLI 拒绝初始化能力或本地无模型回合（num_turns == 0）时置位，Done 后直接关闭 stdin。
+    prompt_suggestion_disabled: bool,
+    /// Unlike a local command, an initialization error applies to all turns on this pipe.
+    prediction_init_rejected: bool,
+    /// 预测超时主动收敛时置位，避免把随后终止进程导致的非零退出误报为 engine stderr 警告。
+    prompt_suggestion_expired: bool,
     pub(super) followup_deadline: Option<tokio::time::Instant>,
     pub(super) followup_rx:
         Option<tokio::sync::oneshot::Receiver<super::registry::FollowupRequest>>,
@@ -121,6 +131,11 @@ impl TurnState {
             gen_ms: 0,
             pending_background_tasks: 0,
             awaiting_followup: false,
+            prompt_suggestion_deadline: None,
+            prompt_suggestion_received: false,
+            prompt_suggestion_disabled: false,
+            prediction_init_rejected: false,
+            prompt_suggestion_expired: false,
             followup_deadline: None,
             followup_rx: None,
         }
@@ -250,6 +265,7 @@ pub(crate) struct TurnCore {
     /// mission turns, other engines, tests — keeps the old settle behavior:
     /// stdin closes at `done` and the process exits instead of idling.
     pub(crate) followup: Option<FollowupPrefs>,
+    pub(crate) prompt_suggestions: bool,
 }
 
 // A native session can still belong to another turn while this resume is
@@ -498,8 +514,82 @@ impl TurnCore {
         );
     }
 
+    /// Claude / Codex 的预测权限按回合存于 registry：关闭开关、插件/自动发送都会清掉
+    /// 本 run 的门控，而进程本身仍可继续完成正常回复或后台任务。
+    fn prompt_suggestions_active(&self) -> bool {
+        self.prompt_suggestions && self.registry.prompt_suggestions_allowed(&self.run_id)
+    }
+
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.dispatch(state, event, false);
+    }
+
+    pub(crate) fn complete_for_prediction(
+        &self,
+        state: &mut TurnState,
+        usage: Option<Value>,
+        owner: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        // 延迟完成的读取器不能清空同名重试回合的审批或发送旧的 Done。
+        let Some(entry) = self
+            .registry
+            .get(&self.run_id)
+            .filter(|entry| entry.run_id == self.run_id && Arc::ptr_eq(&entry.killed, owner))
+        else {
+            return false;
+        };
+        settle_entry_cards(self, state, &entry);
+        self.registry.settle_pending_rpc_replies(&self.run_id);
+        let session_id = state.native_session_id.clone();
+        let parked =
+            self.registry
+                .park_prediction(&self.engine_id, &self.run_id, session_id.as_deref());
+        self.dispatch(state, EngineEvent::Done { session_id, usage }, parked);
+        parked
+    }
+
+    fn expire_prompt_suggestion(&self, state: &mut TurnState) {
+        state.prompt_suggestion_expired = true;
+        // Timeout cleanup must not depend on the per-run permission: after the
+        // user turns predictions off, the normal PromptSuggestion(None) event
+        // is filtered, which used to leave the deadline and parked child alive.
+        if state.prompt_suggestion_deadline.take().is_some() && !state.prompt_suggestion_received {
+            state.prompt_suggestion_received = true;
+            state.push(
+                &self.sink,
+                &self.run_id,
+                &self.engine_id,
+                "prompt_suggestion",
+                serde_json::json!({ "text": null }),
+            );
+            self.finish_claude_prediction();
+        }
+    }
+
+    fn finish_claude_prediction(&self) {
+        let Some(entry) = self.registry.prediction(&self.run_id) else {
+            return;
+        };
+        // 退出监视器可能一直持有 child 锁。先发 EOF，若仍未退出再走进程组终止路径。
+        let registry = Arc::clone(&self.registry);
+        tokio::spawn(async move {
+            if let Some(stdin) = &entry.stdin {
+                let until = tokio::time::Instant::now() + PREDICTION_EXIT_GRACE;
+                if let Ok(mut guard) = tokio::time::timeout_at(until, stdin.lock()).await {
+                    guard.take();
+                }
+                tokio::time::sleep_until(until).await;
+            }
+            if entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || registry.stop_prediction_if_current(entry))
+                    .await
+            {
+                eprintln!("[engine] stopping Claude prompt prediction failed: {error}");
+            }
+        });
     }
 
     fn park_input(&self, state: &mut TurnState) {
@@ -508,6 +598,7 @@ impl TurnCore {
                 id,
                 &self.run_id,
                 prefs.clone(),
+                self.prompt_suggestions && !state.prediction_init_rejected,
             ));
         }
     }

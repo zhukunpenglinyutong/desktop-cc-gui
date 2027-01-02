@@ -54,6 +54,7 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
 /// The pairing code can rotate between reading preferences and saving them.
 /// A whole-window snapshot has no authority over pairing or the relay.
 fn preserve_dedicated_fields(incoming: &mut AppSettings, current: &AppSettings) {
+    incoming.prompt_suggestions = current.prompt_suggestions;
     incoming.web_auth_enabled = current.web_auth_enabled;
     incoming.web_auth_key.clone_from(&current.web_auth_key);
     incoming.web_relay_url.clone_from(&current.web_relay_url);
@@ -148,6 +149,34 @@ pub fn set_workspace_default_engine<R: tauri::Runtime>(
     Ok(engines)
 }
 
+/// Prepare a full-object write against the stored snapshot. Read failures are
+/// authoritative for every surface: a corrupt settings file must never let a
+/// stale full object re-enable command-owned fields such as predictions.
+fn merge_full_settings_for_write(
+    mut settings: AppSettings,
+    current: Result<AppSettings, String>,
+    remote_merge: Option<fn(AppSettings, &AppSettings) -> AppSettings>,
+) -> Result<(AppSettings, Option<String>), String> {
+    let current = current
+        .as_ref()
+        .map_err(|e| format!("read settings: {e}"))?;
+    if let Some(merge) = remote_merge {
+        settings = merge(settings, current);
+    }
+    // Reject a changed, invalid Codex executable before committing the full
+    // snapshot. Unchanged stale overrides still go through normal migration.
+    if let Some(bin) = settings
+        .bin_override("codex")
+        .filter(|s| !s.trim().is_empty())
+    {
+        if Some(bin) != current.bin_override("codex") {
+            validate_bin_override(bin)?;
+        }
+    }
+    preserve_dedicated_fields(&mut settings, current);
+    Ok((settings, current.codex_home.clone()))
+}
+
 /// Full-object settings write. Reading the stored copy, merging fields the
 /// incoming object must not reset, and persisting all happen under the one
 /// settings write lock: read-then-lock let a concurrent dedicated write
@@ -161,33 +190,25 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
 ) -> Result<(), String> {
     let (prev_home, result) = {
         let _guard = settings_write_lock();
-        let current = read_settings()?;
-        if let Some(merge) = remote_merge {
-            settings = merge(settings, &current);
-        }
-        // A typo in the executable picker must not commit a warning that
-        // silently clears the previous override. Unchanged, stale paths can
-        // still be discarded by the usual settings migration below.
-        if let Some(bin) = settings
-            .bin_override("codex")
-            .filter(|s| !s.trim().is_empty())
-        {
-            if Some(bin) != current.bin_override("codex") {
-                validate_bin_override(bin)?;
+        let (merged, prev_home) =
+            merge_full_settings_for_write(settings, read_settings(), remote_merge)?;
+        settings = merged;
+        let committed = persist_settings_committed(&mut settings);
+        // 写盘成功但有警告仍算关闭。只取消已完成聊天的预测，不中断正在生成的回复。
+        if committed.is_ok() && settings.prompt_suggestions != Some(true) {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                state.processes.cancel_predictions();
             }
         }
-        let prev_home = current.codex_home.clone();
-        preserve_dedicated_fields(&mut settings, &current);
-        let result = match persist_settings_committed(&mut settings) {
+        let result = match committed {
             Ok(Some(warning)) => Err(warning),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
         (prev_home, result)
     };
-    // Other surfaces (the composer's proxy toggle) follow along without
-    // re-reading settings.json.
-    let _ = app.emit("settings://changed", ());
+    announce_settings(&app);
     // persist_settings reports committed-with-warnings as Err; the home change
     // is already on disk by then, so gate on the value, not on result.
     if prev_home != settings.codex_home {
@@ -199,6 +220,34 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             );
         }
     }
+    result
+}
+
+/// 下一句预测由专用命令写入，避免其它端的整份设置回写覆盖最新开关。
+/// 提交成功但返回警告时仍按磁盘值执行关闭清理，并广播给所有界面。
+#[tauri::command]
+pub fn set_prompt_suggestions<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    enabled: bool,
+) -> Result<(), String> {
+    let result = {
+        let _guard = settings_write_lock();
+        let mut settings = read_settings()?;
+        settings.prompt_suggestions = Some(enabled);
+        let committed = persist_settings_committed(&mut settings);
+        if committed.is_ok() && !enabled {
+            use tauri::Manager;
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                state.processes.cancel_predictions();
+            }
+        }
+        match committed {
+            Ok(Some(warning)) => Err(warning),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    announce_settings(&app);
     result
 }
 
@@ -292,12 +341,14 @@ pub(crate) fn settings_write_lock() -> parking_lot::MutexGuard<'static, ()> {
 
 /// Through the sink: the webview *and* every browser attached over the bridge
 /// must see the new code, or a phone would keep showing one that is spent.
-pub(crate) fn announce_settings(app: &tauri::AppHandle) {
+pub(crate) fn announce_settings<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use crate::event_sink::Emit;
     use tauri::Manager;
-    app.state::<crate::AppState>()
-        .emitters
-        .emit_json("settings://changed", "null");
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        state.emitters.emit_json("settings://changed", "null");
+    } else {
+        let _ = app.emit("settings://changed", ());
+    }
 }
 
 #[cfg(test)]

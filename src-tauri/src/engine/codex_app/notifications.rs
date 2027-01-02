@@ -59,7 +59,7 @@ fn handle_server_request(
             {
                 // A stale or unrenderable card cannot be answered from this
                 // turn. Reply explicitly so the peer can continue.
-                return Handled::Answer(jsonrpc_result_response(id, json!({ "answers": {} })));
+                return decline_server_request(method, id);
             }
             park_question(core, state, id, params, cards, ids);
             Handled::Parked
@@ -76,15 +76,21 @@ fn handle_server_request(
                     return handled;
                 }
             }
-            Handled::Answer(jsonrpc_result_response(id, codex_approval::decline(method)))
+            decline_server_request(method, id)
         }
-        "mcpServer/elicitation/request" => {
-            Handled::Answer(jsonrpc_result_response(id, json!({ "action": "decline" })))
-        }
-        // Unknown ask: only the peer knows the shape. An empty result still
-        // settles its request — silence is what would deadlock the turn.
-        _ => Handled::Answer(jsonrpc_result_response(id, json!({}))),
+        _ => decline_server_request(method, id),
     }
+}
+
+/// 预测阶段直接走拒绝路径，不弹卡片、不授予工具权限。
+pub(super) fn decline_server_request(method: &str, id: &Value) -> Handled {
+    let result = match method {
+        "item/tool/requestUserInput" => json!({ "answers": {} }),
+        "mcpServer/elicitation/request" => json!({ "action": "decline" }),
+        // 按审批类型拒绝，未知请求返回空对象以免阻塞服务端。
+        _ => codex_approval::decline(method),
+    };
+    Handled::Answer(jsonrpc_result_response(id, result))
 }
 
 /// A notification scoped to a thread other than the one this run drives.
@@ -206,6 +212,15 @@ fn handle_notification(
         // same; `turn/failed` is handled defensively in case a newer CLI emits
         // a notification this schema does not know.
         "turn/completed" | "turn/failed" => {
+            let completed_id = non_blank(params.pointer("/turn/id"));
+            view.prediction_eligible = method == "turn/completed"
+                && completed_id.is_some()
+                && completed_id == view.turn_id.as_deref()
+                && view
+                    .thread_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && params["threadId"] == id)
+                && params["turn"]["status"] == "completed";
             return finish_turn(core, state, method, params);
         }
         // Non-terminal by contract (`willRetry`): the CLI is retrying an

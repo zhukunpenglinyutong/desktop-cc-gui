@@ -11,6 +11,7 @@ pub(super) use staging::LaunchArtifacts;
 struct ChatRun<'a> {
     state: &'a crate::AppState,
     sink: Arc<event_sink::EventSink>,
+    prediction_generation: Option<u64>,
     engine: String,
     run_id: String,
     killed: Arc<AtomicBool>,
@@ -27,6 +28,10 @@ impl ChatRun<'_> {
 
     fn core(&self, followup: Option<registry::FollowupPrefs>) -> TurnCore {
         TurnCore {
+            prompt_suggestions: self
+                .state
+                .processes
+                .prompt_suggestions_allowed(&self.run_id),
             sink: Arc::clone(&self.sink),
             registry: Arc::clone(&self.state.processes),
             engine_id: self.engine.clone(),
@@ -71,6 +76,7 @@ pub(super) async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    user_chat: bool,
 ) -> Result<SendResult, String> {
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -108,6 +114,7 @@ pub(super) async fn send_message_inner_with_sink(
         killed: Arc::clone(&killed),
     };
     let run = ChatRun {
+        prediction_generation: None,
         state,
         sink,
         engine,
@@ -132,6 +139,7 @@ pub(super) async fn send_message_inner_with_sink(
         memory_bot,
         allowed_tools,
         no_tools,
+        user_chat,
     )
     .await
 }
@@ -164,7 +172,7 @@ pub(super) fn reserve_chat_run(
     if engine == "omp" && session_id.is_some_and(|sid| map.contains_key(sid)) {
         return Err("该 OMP 会话正在运行或启动，请等待上一轮结束后重试".into());
     }
-    if map.contains_key(run_id) {
+    if map.contains_key(run_id) || processes.prediction(run_id).is_some() {
         return Err("run id already active".into());
     }
     // The replacement borrows exactly one live slot, including a fallback
@@ -195,6 +203,14 @@ pub(super) fn reserve_chat_run(
     Ok((killed, reader_abort))
 }
 
+/// 复用不能补发初始化帧，只有启动时启用且本轮获准时才传递预测权限。
+pub(super) fn followup_prompt_suggestions(
+    parked: &registry::AwaitingFollowup,
+    generation: Option<u64>,
+) -> Option<u64> {
+    generation.filter(|_| parked.prompt_suggestions)
+}
+
 // 图片和启动配置已经校验。等待 stdin 期间读取器仍可处理自动续答，领取后
 // 交给同一个读取器裁决，不能由发送端直接向可能已经恢复的进程写入。
 pub(super) async fn deliver_to_idle_followup(
@@ -202,11 +218,21 @@ pub(super) async fn deliver_to_idle_followup(
     parked: &Arc<registry::AwaitingFollowup>,
     run_id: &str,
     payload: Option<String>,
+    prediction_generation: Option<u64>,
 ) -> Result<bool, String> {
     let stdin = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
         Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
         _ => None,
     };
+    // 已取得写锁，在用户帧之前覆盖进程级开关。非用户来源和已撤销的发送绝不沿用旧权限。
+    let payload = payload.map(|body| {
+        if !parked.prompt_suggestions {
+            return body;
+        }
+        let allowed = prediction_generation == Some(registry.prediction_generation());
+        let control = prompt_suggestions::claude_prediction_control(allowed);
+        format!("{control}\n{body}")
+    });
     let (reply, result) = tokio::sync::oneshot::channel();
     let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sender = registry
@@ -214,6 +240,7 @@ pub(super) async fn deliver_to_idle_followup(
         .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
     sender
         .send(registry::FollowupRequest {
+            prediction_generation,
             run_id: run_id.to_string(),
             payload,
             stdin,
@@ -237,7 +264,7 @@ pub(super) async fn deliver_to_idle_followup(
 /// registry entry so an interrupt from the launch window is honored.
 #[allow(clippy::too_many_arguments)]
 async fn send_reserved(
-    run: ChatRun<'_>,
+    mut run: ChatRun<'_>,
     parked: Option<Arc<registry::AwaitingFollowup>>,
     workspace_path: String,
     session_id: Option<String>,
@@ -253,6 +280,7 @@ async fn send_reserved(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    user_chat: bool,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
@@ -264,7 +292,9 @@ async fn send_reserved(
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = parked.is_some();
 
-    let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+    let generation = run.state.processes.prediction_generation();
+    let user_chat = user_chat && Arc::ptr_eq(&run.sink, &run.state.sink);
+    let (prepared, predict) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
         // 授权目录通过启动参数传递。无工具轮次不挂载目录。
         let additional_dirs = if no_tools {
@@ -310,17 +340,22 @@ async fn send_reserved(
             None
         };
 
-        Ok(PreparedSend {
-            wsl_tp,
-            launch,
-            artifacts,
-            child_search_path: resolve::cli_search_path(),
-            slash_catalog,
-        })
+        let predict = wsl_tp.is_none()
+            && prompt_suggestions::enabled_for(&engine_for_launch, &launch.req, user_chat);
+        Ok((
+            PreparedSend {
+                wsl_tp,
+                launch,
+                artifacts,
+                child_search_path: resolve::cli_search_path(),
+                slash_catalog,
+            },
+            predict,
+        ))
     })
     .await
     .map_err(|e| format!("prepare launch task failed: {e}"))??;
-
+    run.prediction_generation = predict.then_some(generation);
     resume_or_dispatch(run, prepared, workspace_path, parked, computer_use).await
 }
 
@@ -351,7 +386,16 @@ async fn resume_or_dispatch(
             None
         };
 
-        if deliver_to_idle_followup(&run.state.processes, &waiting, &run.run_id, payload).await? {
+        let prediction = followup_prompt_suggestions(&waiting, run.prediction_generation);
+        if deliver_to_idle_followup(
+            &run.state.processes,
+            &waiting,
+            &run.run_id,
+            payload,
+            prediction,
+        )
+        .await?
+        {
             return Ok(SendResult {
                 run_id: run.run_id,
                 session_id: prepared.launch.req.session_id,
@@ -423,6 +467,14 @@ async fn dispatch(
                 .built
                 .command
                 .env("CCGUI_SERVED_MODEL_FILE", path.as_os_str());
+        }
+    }
+    if wsl_tp.is_none() && matches!(engine, "claude" | "codex") {
+        if let Some(sid) = launch.req.session_id.as_deref() {
+            run.state
+                .processes
+                .stop_predictions_for_session(engine, sid)
+                .await;
         }
     }
     // Host-stream engines drive their own transport: no child process — the

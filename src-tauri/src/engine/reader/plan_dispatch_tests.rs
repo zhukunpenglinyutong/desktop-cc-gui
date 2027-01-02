@@ -29,6 +29,7 @@ fn ready_core(tag: &str, drop_table: bool) -> (TurnCore, Arc<Collector>, Arc<cra
     }
     let collector = Arc::new(Collector::default());
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: event_sink::EventSink::new(collector.clone()),
         registry: Arc::new(ProcessRegistry::default()),
         engine_id: "dsh".into(),
@@ -170,6 +171,7 @@ async fn stage_claude_frame_closes_stdin_on_write_timeout() {
     let guard = Arc::clone(&stdin).lock_owned().await;
     let (reply, _rx) = tokio::sync::oneshot::channel();
     let request = crate::engine::registry::FollowupRequest {
+        prediction_generation: None,
         run_id: "r-timeout".into(),
         payload: Some("x".repeat(512 * 1024)),
         stdin: Some(guard),

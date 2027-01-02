@@ -1,3 +1,6 @@
+import { clearAllSuggestions, clearSessionSuggestion } from "../prompt-suggestions";
+import { APP_SETTINGS_CHANGED_EVENT, WEB_BRIDGE_RECONNECTED_EVENT } from "@/lib/settings-events";
+import { refreshPromptSuggestions } from "./session-catalog";
 import { ipc } from "@/lib/ipc";
 import { listenEngineEvents, listenSessionsChanged, listenComputerUseEscape } from "@/lib/events";
 import { errorText } from "@/lib/errors";
@@ -88,6 +91,14 @@ function subscribeSessionEvents(
         }
       }),
     ),
+  );
+  window.addEventListener(WEB_BRIDGE_RECONNECTED_EVENT, clearAllSuggestions);
+  eventTeardowns.push(() =>
+    window.removeEventListener(WEB_BRIDGE_RECONNECTED_EVENT, clearAllSuggestions),
+  );
+  window.addEventListener(APP_SETTINGS_CHANGED_EVENT, refreshPromptSuggestions);
+  eventTeardowns.push(() =>
+    window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, refreshPromptSuggestions),
   );
   // Settings' CLI enable switch / channel edits: re-filter history and
   // picker options without a restart.
@@ -234,6 +245,7 @@ function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatS
     }
     try {
       await ipc.archiveSession(session);
+      clearSessionSuggestion(key);
       cancelRefreshCheck(key);
     } catch (error) {
       set({ actionError: errorText(error) });
@@ -284,6 +296,7 @@ function createDeleteSession({ set, get, forgetClosedTab, removeTab }: SessionDe
     set({ actionError: null });
     const key = sessionKey(engine, sessionId, "");
     cancelRefreshCheck(key);
+    clearSessionSuggestion(key);
     const tab = get().openTabs.find(
       (t) => t.engine === engine && t.sessionId === sessionId,
     );

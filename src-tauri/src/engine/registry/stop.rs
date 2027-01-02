@@ -38,13 +38,7 @@ impl ProcessRegistry {
     /// several parallel runs must all die on a single stop, or the survivors
     /// keep streaming and fight the next run over the session file.
     pub fn kill(self: &Arc<Self>, key: &str) -> bool {
-        let mut entries: Vec<(
-            u32,
-            String,
-            Option<Arc<TokioMutex<tokio::process::Child>>>,
-            Arc<std::sync::atomic::AtomicBool>,
-            Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
-        )> = match self.0.lock() {
+        let entries = match self.0.lock() {
             Ok(map) => {
                 let mut idle = self.4.lock().unwrap_or_else(|e| e.into_inner());
                 let parked = idle.iter_mut().filter_map(|(session, process)| {
@@ -54,11 +48,20 @@ impl ProcessRegistry {
                     process.resume.take();
                     Some(&process.entry)
                 });
+                let predictions = self.6.lock().unwrap_or_else(|e| e.into_inner());
+                let predicted = predictions.values().filter_map(|parked| {
+                    if parked.entry.run_id == key || parked.session_id.as_deref() == Some(key) {
+                        Some(&parked.entry)
+                    } else {
+                        None
+                    }
+                });
                 let mut seen_pids = std::collections::HashSet::new();
                 map.iter()
                     .filter(|(k, e)| *k == key || e.run_id == key)
                     .map(|(_, entry)| entry)
                     .chain(parked)
+                    .chain(predicted)
                     .filter(|entry| {
                         // A parked child may be handing off to a pid-0 reservation.
                         // Mark both before releasing the registry locks.
@@ -67,30 +70,21 @@ impl ProcessRegistry {
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         seen_pids.insert(entry.pid)
                     })
-                    .map(|e| {
-                        (
-                            e.pid,
-                            e.run_id.clone(),
-                            e.child.clone(),
-                            Arc::clone(&e.killed),
-                            Arc::clone(&e.reader_abort),
-                        )
-                    })
+                    .cloned()
                     .collect()
             }
             Err(_) => Vec::new(),
         };
-        // The registry keys one child under BOTH its session id and run id
-        // (rekey copies): de-duplicate by pid so one stop fires one
-        // taskkill, not one per key.
-        entries.sort_by_key(|(pid, _, _, _, _)| *pid);
-        entries.dedup_by_key(|(pid, _, _, _, _)| *pid);
+        self.kill_entries(entries)
+    }
+
+    pub(super) fn kill_entries(self: &Arc<Self>, entries: Vec<ChildEntry>) -> bool {
         // No Iterator::any here: it short-circuits on the first true, which
         // would leave every later parallel run alive — the exact bug this
         // aggregate kill exists to fix.
         let mut killed_any = false;
-        for (pid, _, child, killed, _) in &entries {
-            killed_any |= Self::kill_entry(child.as_ref(), *pid, killed);
+        for entry in &entries {
+            killed_any |= Self::kill_entry(entry.child.as_ref(), entry.pid, &entry.killed);
         }
         // Backstop for a child that ignores SIGKILL (uninterruptible
         // sleep): its reader parks on wait() after EOF, pinning the Arcs it
@@ -99,15 +93,15 @@ impl ProcessRegistry {
         // on an already-finished task abort is a no-op, so normal stop
         // semantics are unchanged. kill() only runs inside a runtime
         // (spawn_blocking callers), so tokio::spawn is safe here.
-        for (pid, run_id, _, _, reader_abort) in &entries {
-            if let Some(handle) = reader_abort.get() {
+        for entry in entries {
+            if let Some(handle) = entry.reader_abort.get() {
                 let handle = handle.clone();
                 // The abort skips the reader's own remove_if_pid cleanup:
                 // drain the run's entries here or its slots stay pinned
                 // until app exit. On a healthy settle this is a no-op.
                 let registry = Arc::clone(self);
-                let run_id = run_id.clone();
-                let pid = *pid;
+                let run_id = entry.run_id;
+                let pid = entry.pid;
                 tokio::spawn(async move {
                     tokio::time::sleep(READER_SETTLE_GRACE).await;
                     handle.abort();
@@ -116,6 +110,16 @@ impl ProcessRegistry {
             }
         }
         killed_any
+    }
+
+    /// EOF 宽限期结束后只处理原来的预测实例，正常退出或已经换代时直接返回。
+    pub(crate) fn stop_prediction_if_current(self: &Arc<Self>, entry: ChildEntry) {
+        if self
+            .prediction(&entry.run_id)
+            .is_some_and(|current| Arc::ptr_eq(&current.killed, &entry.killed))
+        {
+            self.kill_entries(vec![entry]);
+        }
     }
 
     pub fn kill_all(&self) {
@@ -129,9 +133,11 @@ impl ProcessRegistry {
                     .killed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            let mut predictions = self.6.lock().unwrap_or_else(|e| e.into_inner());
             map.drain()
                 .map(|(_, entry)| entry)
                 .chain(idle.drain().map(|(_, process)| process.entry))
+                .chain(predictions.drain().map(|(_, parked)| parked.entry))
                 .collect()
         };
         // rekey keys one child under BOTH its session id and run id:
@@ -140,6 +146,9 @@ impl ProcessRegistry {
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
+            entry
+                .killed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -165,15 +174,20 @@ impl Drop for ProcessRegistry {
         // kill sweep either (a panicked run leaves live children).
         let map = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         let idle = self.4.get_mut().unwrap_or_else(|e| e.into_inner());
+        let predictions = self.6.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut entries: Vec<ChildEntry> = map
             .drain()
             .map(|(_, entry)| entry)
             .chain(idle.drain().map(|(_, process)| process.entry))
+            .chain(predictions.drain().map(|(_, parked)| parked.entry))
             .collect();
         // Same double-keying as kill_all: signal each process group once.
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
+            entry
+                .killed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {

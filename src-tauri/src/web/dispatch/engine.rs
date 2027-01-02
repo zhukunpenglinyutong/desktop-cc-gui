@@ -3,6 +3,7 @@ use super::*;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
+    send_source: Option<String>,
     run_id: Option<String>,
     engine: String,
     workspace_path: String,
@@ -87,6 +88,7 @@ routes! {
             a.run_id,
             remote_computer_use(a.computer_use),
             a.memory_bot,
+            a.send_source,
         )
         .await),
     close_idle_codebuddy(a: SessionIdArgs) =>

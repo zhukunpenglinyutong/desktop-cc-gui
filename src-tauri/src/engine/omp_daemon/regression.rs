@@ -37,6 +37,7 @@ fn parked(run: &str, pid: u32, request: &str) -> ChildEntry {
 async fn cancel_before_startup(registry: Arc<ProcessRegistry>) -> Vec<Value> {
     let observer = Arc::new(Observer::default());
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(observer.clone()),
         registry,
         engine_id: "omp".into(),

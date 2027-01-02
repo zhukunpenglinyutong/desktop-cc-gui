@@ -1,7 +1,8 @@
+import { dismissPromptSuggestion } from "../prompt-suggestions";
 import { patchSession } from "./stream";
 import { isEmptyAttachments } from "./attachments";
 import type { ChatStore } from "./types";
-import type { StoreSet } from "./context";
+import type { StoreGet, StoreSet } from "./context";
 
 /**
  * Composer and error-banner state: per-key drafts, per-key image attachments,
@@ -10,6 +11,7 @@ import type { StoreSet } from "./context";
 
 export interface ComposerDeps {
   set: StoreSet;
+  get: StoreGet;
 }
 
 export function createComposerActions(
@@ -24,13 +26,16 @@ export function createComposerActions(
   | "dismissSessionError"
   | "setSessionError"
 > {
-  const { set } = deps;
+  const { set, get } = deps;
 
   return {
     setDraft: (key, text) => {
+      // Plugin prefills and file imports can land while this tab is hidden.
+      if (text || get().drafts[key]) dismissPromptSuggestion(key);
       set((s) => ({ drafts: { ...s.drafts, [key]: text } }));
     },
     setComposerAttachments: (key, next) => {
+      if (next?.images.length || get().composerAttachments[key]?.images.length) dismissPromptSuggestion(key);
       set((s) => {
         const current = s.composerAttachments[key];
         // A slice with nothing in it is stored as ABSENT: readers fall back to

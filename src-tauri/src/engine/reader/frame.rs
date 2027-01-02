@@ -28,7 +28,9 @@ impl Frame {
                 mut request,
                 needs_reply: true,
             } if !can_commit && request.stdin.is_some() => {
-                if !frame_live(ctx, &request) || !finish_frame(&mut request).await {
+                if !frame_live(ctx, &request)
+                    || !finish_frame(&mut request, &ctx.core.registry).await
+                {
                     ctx.dispatch_event(state, EngineEvent::Error("CCGUI_FOLLOWUP_CHANGED".into()));
                     return false;
                 }

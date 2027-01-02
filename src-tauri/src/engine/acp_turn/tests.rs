@@ -41,6 +41,7 @@ pub(in crate::engine) fn test_core(
         },
     );
     let core = TurnCore {
+        prompt_suggestions: false,
         sink: EventSink::new(emitter.clone()),
         registry: Arc::clone(&registry),
         engine_id: engine.to_string(),

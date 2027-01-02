@@ -50,6 +50,11 @@ pub(super) fn send_host_stream(
     let session_id = launch.req.session_id.clone();
     let pending = PendingHost::register(&run, session_id.as_deref())?;
     let pid = pending.pid;
+    if run.engine == "codex" {
+        run.state
+            .processes
+            .activate_prediction(&run.run_id, run.prediction_generation);
+    }
     let core = run.core(None);
     let dsh_host = run.state.dsh_host.clone();
     let opencode_server = run.state.opencode_server.clone();
