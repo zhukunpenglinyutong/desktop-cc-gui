@@ -40,6 +40,40 @@ export function useDismissOnOutsidePress(
   }, [isOpen]);
 }
 
+function watchTriggerPress(trigger: HTMLElement, pointerId: number) {
+  const controller = new AbortController();
+  const options = { capture: true, signal: controller.signal };
+  const reset = () => controller.abort();
+  let released = false;
+
+  // A second contact elsewhere must not end this press. After release, a
+  // fresh tap on the trigger may have a different pointerId.
+  document.addEventListener("pointerdown", (next) => {
+    if (next.pointerId === pointerId || (released && trigger.contains(next.target as Node))) reset();
+  }, options);
+  document.addEventListener("pointercancel", (cancel) => {
+    if (cancel.pointerId === pointerId) reset();
+  }, options);
+  document.addEventListener("pointerup", (up) => {
+    if (up.pointerId !== pointerId) return;
+    released = true;
+    if (!trigger.contains(up.target as Node)) reset();
+  }, options);
+  trigger.addEventListener("keydown", (event) => {
+    if (event.target !== trigger || event.isComposing || event.repeat) return;
+    const openList = trigger.getAttribute("aria-haspopup") === "listbox"
+      && (event.key === "ArrowDown" || event.key === "ArrowUp");
+    if (event.key === "Enter" || event.key === " " || openList) reset();
+  }, options);
+  trigger.addEventListener("click", () => {
+    // Touch compatibility clicks can arrive in a later task without the
+    // original pointerId. Let React handle the click before cleanup.
+    const timer = window.setTimeout(reset, 0);
+    controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  }, options);
+  return controller;
+}
+
 /**
  * Companion fix for the same `isNonModal` popovers: pressing the trigger
  * while the popover is open should close it (toggle), but React Aria fires
@@ -65,35 +99,20 @@ export function useTriggerToggle(
   useEffect(() => {
     if (!isOpen) return;
 
-    // Reopening during the exit animation reuses the panel, so React Aria's
-    // mount-only focus effect won't run. Restore keyboard navigation and Esc
-    // only if focus is still on the trigger, never over a focused child.
+    // A dialog reused during exit misses its mount autofocus. Keep focus
+    // inside it for Esc, without overriding a child or Select's listbox.
     const trigger = triggerRef.current;
     const id = trigger?.getAttribute("aria-controls");
     if (id && document.activeElement === trigger) {
-      document.getElementById(id)?.focus({ preventScroll: true });
+      const panel = document.getElementById(id);
+      if (panel?.getAttribute("role") === "dialog") panel.focus({ preventScroll: true });
     }
 
     const handlePointerDown = (event: PointerEvent) => {
-      if (event.button !== 0 || !triggerRef.current?.contains(event.target as Node)) return;
-      const controller = new AbortController();
-      press.current = controller;
-      const options = { capture: true, signal: controller.signal };
-      const reset = () => controller.abort();
-      // A cancelled or dragged press may never produce a click. Never consume
-      // the next pointer or keyboard activation in its place.
-      document.addEventListener("pointerdown", reset, options);
-      document.addEventListener("keydown", reset, options);
-      document.addEventListener("pointercancel", reset, options);
-      document.addEventListener("pointerup", (up) => {
-        if (!triggerRef.current?.contains(up.target as Node)) reset();
-      }, options);
-      document.addEventListener("click", () => {
-        // Touch may dispatch click in a later task than pointerup. Wait until
-        // that click reaches React before cleaning up an unused guard.
-        const timer = window.setTimeout(reset, 0);
-        controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
-      }, options);
+      const button = triggerRef.current;
+      if (event.button !== 0 || event.isPrimary === false || !button?.contains(event.target as Node)) return;
+      press.current?.abort();
+      press.current = watchTriggerPress(button, event.pointerId);
     };
 
     document.addEventListener("pointerdown", handlePointerDown, true);
