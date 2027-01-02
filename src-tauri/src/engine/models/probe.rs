@@ -83,7 +83,7 @@ pub(in crate::engine) async fn run_probe_with_env_budget(
         // grandchildren (Windows `.cmd` shims / Bun native workers).
         .kill_on_drop(true);
     #[cfg(unix)]
-    cmd.process_group(0);
+    crate::engine::detach_from_terminal(&mut cmd);
     #[cfg(windows)]
     crate::engine::hide_console(&mut cmd);
     let mut child = cmd

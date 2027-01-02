@@ -411,7 +411,7 @@ pub(crate) async fn ensure_server(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(&mut command);
     #[cfg(windows)]
     crate::engine::hide_console(&mut command);
     let mut child = command.spawn().map_err(|e| {

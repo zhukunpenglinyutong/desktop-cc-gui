@@ -186,9 +186,9 @@ impl Drop for ProcessRegistry {
     }
 }
 
-/// SIGKILL the child's whole process group (spawn used `process_group(0)`,
-/// so pgid == pid). Grandchildren holding the stdout pipe die too, which is
-/// what lets the reader task observe EOF and drain the registry.
+/// SIGKILL the child's process group (`detach_from_terminal` sets pgid == pid).
+/// Grandchildren still in that group release their stdout handles too, so
+/// the reader can observe EOF and drain the registry.
 #[cfg(unix)]
 pub(crate) fn kill_process_group(pid: u32) {
     // SAFETY: kill with a negated pgid signals the group; no memory touched.

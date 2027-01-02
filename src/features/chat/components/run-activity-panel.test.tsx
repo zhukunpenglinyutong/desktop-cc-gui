@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
 import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import type { RunActivitySnapshot } from "../run-activity";
@@ -114,6 +115,25 @@ describe("RunActivityTrigger", () => {
       await Promise.resolve();
     });
     expect(runActivity).toHaveBeenCalledTimes(2);
+  });
+
+  it("carries the same duration to minutes in both the live timer and the open panel", async () => {
+    const startedAt = Date.now() - 59_975;
+    runActivity.mockResolvedValue([snapshot({
+      startedAtMs: startedAt, nowMs: Date.now(), lastEventAtMs: startedAt, lastOutputAtMs: startedAt,
+      lastEvent: "tool_result", retries: [], retrying: false,
+    })]);
+    act(() => root.render(
+      <RunActivityTrigger sessionKey={KEY}>
+        <AgentThinking label="Responding" startedAt={startedAt} />
+      </RunActivityTrigger>,
+    ));
+
+    await open();
+    const panel = document.querySelector('[data-testid="run-activity-panel"]');
+    expect(panel?.textContent).toContain(i18n.t("chat.runActivity.ago", { duration: "1m" }));
+    expect(panel?.textContent).not.toContain("60.0s");
+    expect(trigger().textContent).toContain("1m0s");
   });
 
   it("closes and stops polling when its kept-alive timeline is hidden", async () => {

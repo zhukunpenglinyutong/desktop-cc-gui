@@ -86,6 +86,7 @@ export function Select<T extends object>({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLElement>(null);
   const [isOpen, setIsOpen] = useState(false);
+  const [listKey, setListKey] = useState(0);
   useDismissOnOutsidePress(isOpen, () => setIsOpen(false), [triggerRef, popoverRef]);
   // Pressing the trigger while open closes the popover instead of reopening
   const allowOpenChange = useTriggerToggle(isOpen, triggerRef);
@@ -95,7 +96,13 @@ export function Select<T extends object>({
       ref={ref}
       {...props}
       isOpen={isOpen}
-      onOpenChange={(o) => allowOpenChange(o) && setIsOpen(o)}
+      onOpenChange={(next) => {
+        if (!allowOpenChange(next)) return;
+        // Reopening an exiting popover reuses the last browsed row. Remount
+        // just the list so React Aria applies its normal initial focus rules.
+        if (next && !isOpen && popoverRef.current) setListKey((key) => key + 1);
+        setIsOpen(next);
+      }}
       className={cx("group flex flex-col", className)}
     >
       {({ isOpen }) => (
@@ -146,6 +153,7 @@ export function Select<T extends object>({
             )}
           >
             <AriaListBox
+              key={listKey}
               items={items}
               className={cx(MENU_ITEMS_CONTAINER, "max-h-[240px] overflow-auto")}
             >

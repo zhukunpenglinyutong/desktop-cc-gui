@@ -43,7 +43,7 @@ pub(super) async fn run_git(
     // cancel sweeps fetch's helper children (ssh) too; job object on
     // Windows so app exit never orphans the tree.
     #[cfg(unix)]
-    command.process_group(0);
+    crate::engine::detach_from_terminal(&mut command);
     #[cfg(windows)]
     crate::engine::hide_console(&mut command);
     let mut child = command.spawn().map_err(|e| format!("spawn git: {e}"))?;
