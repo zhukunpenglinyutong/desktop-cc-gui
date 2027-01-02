@@ -182,9 +182,15 @@ pub(in crate::engine) async fn accept_claude_turn(
     if let Some(prefs) = &ctx.core.followup {
         crate::mcp::register_run(&ctx.core.run_id, &prefs.workspace.to_string_lossy());
     }
+    let accepted = !ctx.killed.load(SeqCst) && (queued || finish_frame(request).await);
+    if accepted {
+        if let Some(event) = request.user_event.take() {
+            ctx.core.sink.push(event);
+        }
+    }
     *state = begin_process_turn(ctx);
     state.pending_background_tasks = pending;
-    if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
+    if !accepted {
         ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
     }
     Ok(true)

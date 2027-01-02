@@ -63,7 +63,7 @@ async fn done_with_pending_background_task_parks_and_resumes_the_run() {
     assert!(registry.take_awaiting_followup(&parked).is_none());
     core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
     assert!(state.followup_deadline.is_none());
-    let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into())).await;
+    let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into()), None).await;
     assert_eq!(send.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
     assert!(
         registry.awaiting_followup("s-1").is_none(),

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn send_child(
-    run: ChatRun<'_>,
+    mut run: ChatRun<'_>,
     prepared: PreparedSend,
     workspace_path: String,
     followup: Option<registry::FollowupPrefs>,
@@ -25,6 +25,7 @@ pub(super) async fn send_child(
     }
     let spawned = spawn_registered(&run, &mut prepared.launch)?;
     let session_id = prepared.launch.built.preassigned_session_id.clone();
+    run.publish_prompt(session_id.as_deref());
     read_child(
         &run,
         prepared,
@@ -146,6 +147,7 @@ async fn resume_codebuddy(
             let turn = codebuddy::ResumeTurn {
                 run_id: run.run_id.clone(),
                 session_id: session_id.to_string(),
+                user_event: run.user_event.clone(),
                 // The launch payload starts with the one-time CLI handshake.
                 payload: payload.rsplit('\n').next().unwrap_or(payload).to_owned(),
                 killed: Arc::clone(&run.killed),

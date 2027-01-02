@@ -84,6 +84,7 @@ struct ParkedTurn {
 }
 
 pub(crate) struct FollowupRequest {
+    pub user_event: Option<Value>,
     pub run_id: String,
     pub payload: Option<String>,
     pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,

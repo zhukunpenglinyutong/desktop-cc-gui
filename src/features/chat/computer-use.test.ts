@@ -86,6 +86,24 @@ describe("computer-use sends", () => {
     expect(vi.mocked(ipc.computerUseSetActive)).not.toHaveBeenCalled();
   });
 
+  it("resends an observed user message without inheriting local computer control", async () => {
+    await useChatStore.getState().send("本机操作", [], { computerUse: true });
+    const { handleEngineEvents } = await import("./store/engine-events");
+    const remote = { engine: "omp", sessionId: "s-1", runId: "phone" };
+    handleEngineEvents([
+      { ...remote, runId: "run-1", seq: 1, kind: "done", data: {} },
+      { ...remote, seq: 0, kind: "message", data: { role: "user", text: "远程提问" } },
+      { ...remote, seq: 1, kind: "done", data: {} },
+    ], {
+      set: useChatStore.setState, get: useChatStore.getState, drainQueue: () => {},
+      markUnseenIfBackground: () => {}, upsertSessionMeta: () => {},
+    });
+    await useChatStore.getState().resendLastUser(KEY);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ prompt: "远程提问", computerUse: false }),
+    );
+  });
+
   it("refuses an engine that cannot mount the driver", async () => {
     useChatStore.setState({ engines: [engine("codex", false)] });
     await useChatStore

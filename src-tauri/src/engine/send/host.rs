@@ -42,13 +42,19 @@ impl Drop for PendingHost {
 /// then detach it. The task dispatches the same event kinds as `run_reader`
 /// and settles the turn itself (done/error + registry cleanup).
 pub(super) fn send_host_stream(
-    run: ChatRun<'_>,
+    mut run: ChatRun<'_>,
     launch: Launch,
     mut artifacts: LaunchArtifacts,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
 ) -> Result<SendResult, String> {
     let session_id = launch.req.session_id.clone();
     let pending = PendingHost::register(&run, session_id.as_deref())?;
+    // OpenCode reserves a run before it can claim a possibly busy session.
+    // Its driver must confirm ownership before sharing the prompt.
+    if run.engine != "opencode" {
+        run.publish_prompt(session_id.as_deref());
+    }
+    let user_event = run.user_event.take();
     let pid = pending.pid;
     let core = run.core(None);
     let dsh_host = run.state.dsh_host.clone();
@@ -68,6 +74,7 @@ pub(super) fn send_host_stream(
                     launch.req,
                     launch.bin,
                     opencode_server,
+                    user_event,
                     killed,
                     pid,
                 )

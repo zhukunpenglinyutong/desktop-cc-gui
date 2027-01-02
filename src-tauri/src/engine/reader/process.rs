@@ -451,6 +451,11 @@ async fn accept_parked(
     if let Some(workspace) = workspace {
         crate::mcp::register_run(&ctx.core.run_id, workspace);
     }
+    if complete {
+        if let Some(event) = next.user_event {
+            ctx.core.sink.push(event);
+        }
+    }
     let _ = next.accept.send(());
     *state = begin_process_turn(ctx);
     if complete && !ctx.killed.load(std::sync::atomic::Ordering::SeqCst) {

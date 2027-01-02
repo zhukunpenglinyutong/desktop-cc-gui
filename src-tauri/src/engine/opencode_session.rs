@@ -46,6 +46,7 @@ const KILL_POLL: Duration = Duration::from_millis(150);
 /// Per-turn projection state for the SSE stream.
 #[derive(Default)]
 struct TurnView {
+    user_event: Option<Value>,
     /// (messageID, partID) → part type, so deltas route text vs reasoning
     /// (both delta on the part's `text` field; the type only arrives with
     /// `message.part.updated`).
@@ -75,6 +76,7 @@ pub(crate) async fn run_server_turn(
     req: SendRequest,
     bin: String,
     server: Arc<OpencodeServerState>,
+    user_event: Option<Value>,
     killed: Arc<AtomicBool>,
     virtual_pid: u32,
 ) {
@@ -83,6 +85,7 @@ pub(crate) async fn run_server_turn(
         req,
         bin,
         server,
+        user_event,
         killed,
         virtual_pid,
         opencode_server::DEFAULT_PORT,
@@ -96,6 +99,7 @@ async fn run_server_turn_with_probe_port(
     req: SendRequest,
     bin: String,
     server: Arc<OpencodeServerState>,
+    user_event: Option<Value>,
     killed: Arc<AtomicBool>,
     virtual_pid: u32,
     probe_port: u16,
@@ -103,7 +107,10 @@ async fn run_server_turn_with_probe_port(
     // Before claiming the alias, failures belong to the sender's run alone.
     // A session id would let observers settle the other client's live turn.
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
+    let mut view = TurnView {
+        user_event,
+        ..TurnView::default()
+    };
 
     // Also releases the aliases on forced abort while starting or streaming.
     let registry_guard =
@@ -183,6 +190,14 @@ async fn turn_inner(
         }
         None => create_session(&server, &directory, req).await?,
     };
+    if let Some(mut event) = view
+        .user_event
+        .take()
+        .filter(|_| !killed.load(Ordering::SeqCst))
+    {
+        event["sessionId"] = Value::from(session_id.as_str());
+        core.sink.push(event);
+    }
     core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
     if killed.load(Ordering::SeqCst) {
         return Ok(());

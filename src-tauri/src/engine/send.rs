@@ -11,6 +11,7 @@ pub(super) use staging::LaunchArtifacts;
 struct ChatRun<'a> {
     state: &'a crate::AppState,
     sink: Arc<event_sink::EventSink>,
+    user_event: Option<Value>,
     engine: String,
     run_id: String,
     killed: Arc<AtomicBool>,
@@ -18,6 +19,17 @@ struct ChatRun<'a> {
 }
 
 impl ChatRun<'_> {
+    // Readers start at seq 1. Publish only after registration succeeds,
+    // before a fast reader can emit output or even finish ahead of the ACK.
+    fn publish_prompt(&mut self, session_id: Option<&str>) {
+        if let Some(mut event) = self.user_event.take() {
+            if let Some(id) = session_id {
+                event["sessionId"] = Value::from(id);
+            }
+            self.sink.push(event);
+        }
+    }
+
     fn check_active(&self) -> Result<(), String> {
         if self.killed.load(Ordering::SeqCst) {
             return Err("send cancelled".into());
@@ -107,9 +119,25 @@ pub(super) async fn send_message_inner_with_sink(
         key: run_id.clone(),
         killed: Arc::clone(&killed),
     };
+    // Capture the original chat input before prepare_launch adds private
+    // contributions. Plugin, mission and translation prompts stay isolated.
+    let user_event = sink.is_chat().then(|| {
+        let mut data = serde_json::json!({ "role": "user", "text": prompt });
+        if let Some(images) = image_paths.as_ref().filter(|images| !images.is_empty()) {
+            data["images"] = serde_json::json!(images);
+        }
+        serde_json::json!({
+            "engine": engine, "runId": run_id, "sessionId": session_id,
+            "seq": 0, "kind": "message", "data": data,
+            "ts": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis() as i64,
+        })
+    });
     let run = ChatRun {
         state,
         sink,
+        user_event,
         engine,
         run_id,
         killed,
@@ -202,6 +230,7 @@ pub(super) async fn deliver_to_idle_followup(
     parked: &Arc<registry::AwaitingFollowup>,
     run_id: &str,
     payload: Option<String>,
+    user_event: Option<Value>,
 ) -> Result<bool, String> {
     let stdin = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
         Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
@@ -216,6 +245,7 @@ pub(super) async fn deliver_to_idle_followup(
         .send(registry::FollowupRequest {
             run_id: run_id.to_string(),
             payload,
+            user_event,
             stdin,
             committed: Arc::clone(&committed),
             reply,
@@ -351,7 +381,15 @@ async fn resume_or_dispatch(
             None
         };
 
-        if deliver_to_idle_followup(&run.state.processes, &waiting, &run.run_id, payload).await? {
+        if deliver_to_idle_followup(
+            &run.state.processes,
+            &waiting,
+            &run.run_id,
+            payload,
+            run.user_event.clone(),
+        )
+        .await?
+        {
             return Ok(SendResult {
                 run_id: run.run_id,
                 session_id: prepared.launch.req.session_id,

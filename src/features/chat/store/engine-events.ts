@@ -2,7 +2,7 @@ import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { sessionKey } from "./persistence";
-import { ambiguousEventSource } from "./session-utils";
+import { ambiguousEventSource, appendCommittedRows } from "./session-utils";
 import {
   appendToolMessages,
   stoppingRuns,
@@ -216,6 +216,13 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
 // A background follow-up can reuse a run id, so each adoption gets its own turn.
 let nextObservedTurn = 0;
 
+function isUserMessage(event: ChatEngineEvent): event is ChatEngineEvent & {
+  data: { role: "user"; text: string; images?: unknown };
+} {
+  const data = event.data as { role?: unknown; text?: unknown } | null;
+  return event.kind === "message" && data?.role === "user" && typeof data.text === "string";
+}
+
 /** Mark a session running off an event of a turn this client never sent: the
  *  phone watching the desktop's run, or the desktop watching the phone's.
  *  Routes the run first so Stop and the orphan sweep reach it, then lifts the
@@ -226,7 +233,10 @@ function adoptObservedRun(
   deps: EngineEventDeps,
 ) {
   deps.cancelSubagentStatusRefresh?.(key);
-  if (!runRouting.has(event.runId)) {
+  // Local sends are routed before invoke. Only the first event of an
+  // unowned run may add a prompt, even if the batch is replayed.
+  const first = !runRouting.has(event.runId);
+  if (first) {
     void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
   const cur = deps.get().bySession[key];
@@ -239,6 +249,17 @@ function adoptObservedRun(
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
     });
+  }
+  if (first && isUserMessage(event)) {
+    const { text, images } = event.data;
+    const paths = Array.isArray(images) ? images.filter((p): p is string => typeof p === "string" && !!p) : [];
+    if (text || paths.length) {
+      appendCommittedRows(deps.set, key, [{
+        role: "user", text, images: paths.length ? paths : undefined,
+        ts: new Date(event.ts ?? Date.now()).toISOString(),
+        observedTurn: deps.get().bySession[key]?.observedTurn,
+      }]);
+    }
   }
   if (!deps.get().streamingByKey[key]) {
     deps.set((s) => ({
@@ -367,7 +388,9 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
     if (ambiguousEventSource(state, key)) return;
   }
   if (!key) {
-    if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
+    // Fresh sessions can receive the prompt before the native id. Use
+    // the same bounded replay as early output from a local launch.
+    if (isUserMessage(event) || [...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
       bufferEarlyEvent(event);
     }
     return;

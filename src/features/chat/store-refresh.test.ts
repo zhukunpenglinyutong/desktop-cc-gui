@@ -346,6 +346,30 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     },
   );
 
+  it("joins a trimmed history prompt while preserving the original input and live reply", async () => {
+    const event = { engine: "codex", sessionId: "shared-page", runId: "page-run" };
+    const page = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+    const loading = useChatStore.getState().selectSession(event.engine, event.sessionId, WS);
+    handleEngineEvents([
+      { ...event, seq: 0, kind: "message", data: { role: "user", text: "继续\n" } },
+      { ...event, seq: 1, kind: "delta", data: "新的" },
+    ], engineDeps());
+    page.resolve({ messages: [
+      { seq: 7, role: "user", text: "继续", ts: "1700000000000" },
+      { seq: 8, role: "assistant", text: "前一轮", ts: "1700000000500" },
+      { seq: 9, role: "user", text: "继续", ts: "1700000001000" },
+    ], nextBefore: 7, subagentHistory: [] });
+    await loading;
+    handleEngineEvents([
+      { ...event, seq: 2, kind: "delta", data: "回答" },
+      { ...event, seq: 3, kind: "done", data: {} },
+    ], engineDeps());
+    const session = useChatStore.getState().bySession["codex/shared-page"];
+    expect(session.messages.map(m => m.text)).toEqual(["继续", "前一轮", "继续\n", "新的回答"]);
+    expect(session.nextBefore).toBe(7);
+  });
+
   it.each([false, true])("joins a live reply and question to the first page once (overlap=%s)", async (overlap) => {
     const sessionId = "observed-history";
     const key = "codex/" + sessionId;
