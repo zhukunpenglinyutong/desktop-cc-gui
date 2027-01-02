@@ -4,6 +4,7 @@ import base from "./vitest.config";
 
 // Keep these explicit. A renamed regression must not silently fall out of PR checks.
 const include = [
+  "src/components/application/agent-thinking/agent-thinking.test.tsx",
   "src/components/application/ai-chat/create-root-cache-store.test.ts",
   "src/components/application/ai-chat/slash-command-menu.test.tsx",
   "src/features/bots/bot-avatar-view.test.tsx",
@@ -25,6 +26,7 @@ const include = [
   "src/features/chat/components/ProcessDisclosure.tools.test.tsx",
   "src/features/chat/components/RunStatusStrip.test.tsx",
   "src/features/chat/components/edit-line-stats.test.ts",
+  "src/features/chat/components/format-duration.test.ts",
   "src/features/chat/components/long-fence.test.ts",
   "src/features/chat/components/math-delimiters.test.ts",
   "src/features/chat/components/resolve-fork-anchor.test.ts",
