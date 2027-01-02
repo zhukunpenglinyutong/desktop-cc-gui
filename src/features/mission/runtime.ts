@@ -1,5 +1,7 @@
 import i18n from "@/lib/i18n";
 import { useChatStore } from "@/features/chat/store";
+import { mayBeInstalled } from "@/lib/engine-availability";
+import type { EngineInfo } from "@/lib/ipc";
 import { buildPrReviewDemoFlow, PR_REVIEW_FLOW_ID } from "./builtin/pr-review";
 import { missionAgentNodeRunner } from "./agent-runner";
 import { MissionScheduler, type MissionEngineEvent } from "./engine/scheduler";
@@ -145,10 +147,10 @@ export interface MissionExecutionResolution {
 
 function engineUsable(
   engine: string,
-  engines: Array<{ id: string; available: boolean; enabled: boolean }>,
+  engines: EngineInfo[],
 ): boolean {
   const info = engines.find((row) => row.id === engine);
-  return !!info && info.available && info.enabled;
+  return !!info && mayBeInstalled(info) && info.enabled;
 }
 
 export function resolveMissionExecution(flow?: MissionFlow | null): MissionExecutionResolution {
@@ -175,7 +177,10 @@ export function resolveMissionExecution(flow?: MissionFlow | null): MissionExecu
       source: "session",
     };
   }
-  const engine = chat.engines.find((info) => info.available && info.enabled);
+  // An automatic pick prefers an engine that was actually found.
+  const engine =
+    chat.engines.find((info) => info.available && info.enabled) ??
+    chat.engines.find((info) => mayBeInstalled(info) && info.enabled);
   const workspace = chat.workspaces[0];
   if (!engine || !workspace) return { execution: null, source: "none" };
   return {

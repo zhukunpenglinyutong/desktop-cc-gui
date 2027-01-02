@@ -118,6 +118,8 @@ async fn drive(
     command: &mut Command,
     killed: &AtomicBool,
 ) -> Result<Option<Value>, String> {
+    // Stopped before this task got to run: start nothing.
+    super::ensure_not_stopped(killed)?;
     let mut spawned = spawn_piped_acp(command, &core.engine_id, &req.workspace)?;
     // Answer paths need this handle before the first handshake frame.
     core.registry

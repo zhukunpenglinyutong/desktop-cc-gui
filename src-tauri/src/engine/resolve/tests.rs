@@ -78,7 +78,7 @@ fn npm_probe_rejects_failed_command() {
 #[cfg(unix)]
 #[test]
 fn cli_search_path_covers_well_known_unix_bins() {
-    let path = cli_search_path();
+    let path = cli_search_path("");
     let joined = path.to_string_lossy();
     assert!(
         joined.contains("/usr/local/bin")
@@ -91,9 +91,10 @@ fn cli_search_path_covers_well_known_unix_bins() {
 #[cfg(unix)]
 #[test]
 fn merge_cli_search_path_keeps_caller_dirs_first_and_dedupes() {
-    let merged = merge_cli_search_path(Some(std::ffi::OsStr::new(
-        "/opt/plugin/bin:/opt/plugin/bin",
-    )));
+    let merged = merge_cli_search_path(
+        Some(std::ffi::OsStr::new("/opt/plugin/bin:/opt/plugin/bin")),
+        "",
+    );
     let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
     assert_eq!(
         dirs.first(),
@@ -145,11 +146,10 @@ fn cli_search_path_lets_env_shebang_find_interpreter() {
         String::from_utf8_lossy(&bare.stderr)
     );
 
-    let mut dirs = vec![root.clone()];
-    for part in std::env::split_paths(&cli_search_path()) {
-        push_unique_path(&mut dirs, part);
-    }
-    let enriched = std::env::join_paths(&dirs).unwrap();
+    let mut dirs = UniquePaths::default();
+    dirs.push(root.clone());
+    dirs.extend(std::env::split_paths(&cli_search_path("")));
+    let enriched = std::env::join_paths(dirs.into_vec()).unwrap();
     let fixed = Command::new(&shim)
         .env("PATH", &enriched)
         .output()
@@ -343,6 +343,7 @@ fn windows_extra_search_paths_cover_npm_global_dir() {
         Some(local_app_data),
         None,
         None,
+        &[],
     );
     let normalized: Vec<String> = paths
         .iter()
@@ -373,13 +374,68 @@ fn strip_verbatim_drops_local_prefix_and_keeps_unc() {
 }
 
 #[test]
+fn unique_paths_keep_first_occurrence_and_order() {
+    let mut paths = UniquePaths::default();
+    paths.extend(["b", "a", "b", "c/", "c", "B"].map(PathBuf::from));
+    let expected: &[&str] = if cfg!(windows) {
+        &["b", "a", "c/"]
+    } else {
+        &["b", "a", "c/", "B"]
+    };
+    let actual = paths.into_vec();
+    assert_eq!(
+        actual.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn concurrent_lookups_compute_search_paths_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cache: SearchPathsCache = StdMutex::new(None);
+    let computed = AtomicUsize::new(0);
+    let barrier = std::sync::Barrier::new(16);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                barrier.wait();
+                let paths = cached_or_compute(&cache, || {
+                    computed.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    vec![PathBuf::from("bin")]
+                });
+                assert_eq!(paths, vec![PathBuf::from("bin")]);
+            });
+        }
+    });
+    assert_eq!(computed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn long_waits_leave_the_async_worker_free() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiting = runtime.spawn(async move {
+        // Runs on the only worker, right behind the wait below.
+        tokio::spawn(async move { sender.send(()).unwrap() });
+        run_blocking(|| receiver.recv_timeout(Duration::from_secs(5)).is_ok())
+    });
+    assert!(runtime.block_on(waiting).unwrap());
+    assert_eq!(run_blocking(|| 1), 1);
+}
+
+#[test]
 fn windows_extra_search_paths_cover_openai_codex_installer() {
     // Emulate an existing installation under %LOCALAPPDATA%/Programs.
     let temp = std::env::temp_dir().join(format!("ccgui-openai-codex-{}", std::process::id()));
     let programs = temp.join("Programs");
     std::fs::create_dir_all(&programs).expect("create Programs dir");
 
-    let paths = build_windows_extra_search_paths(None, None, Some(&temp), None, None);
+    let paths = build_windows_extra_search_paths(None, None, Some(&temp), None, None, &[]);
     let expected = programs.join("OpenAI").join("Codex").join("bin");
     assert!(
         paths.iter().any(|p| p == &expected),
@@ -403,7 +459,7 @@ fn windows_extra_search_paths_cover_codemoss_bundled_claude() {
     // An unrelated package under the same scope must not be picked up.
     std::fs::create_dir_all(scope_dir.join("sdk")).expect("create unrelated dir");
 
-    let paths = build_windows_extra_search_paths(None, Some(&temp), None, None, None);
+    let paths = build_windows_extra_search_paths(None, Some(&temp), None, None, None, &[]);
     assert!(
         paths.iter().any(|p| p == &sdk_dir),
         "missing {} in {paths:?}",
@@ -452,4 +508,318 @@ fn resolve_launchable_cli_binary_passthrough_rules() {
         "/definitely/missing/claude"
     };
     assert_eq!(resolve_launchable_cli_binary(missing), missing);
+}
+
+// ── lookups while the link scan is held ─────────────────────────────────
+
+/// A Windows machine in a temp dir. Every dir is searched only because the
+/// test says so, so this also runs on other systems.
+struct Machine {
+    root: PathBuf,
+    known: Vec<PathBuf>,
+    path: Vec<PathBuf>,
+    links: std::sync::Arc<fnm::MultishellScanner>,
+}
+
+impl Machine {
+    fn new() -> Self {
+        Self::with_npm(|_| None)
+    }
+
+    fn with_npm(
+        npm: impl Fn(&[PathBuf]) -> Option<fnm::LinkedNpm> + Send + Sync + 'static,
+    ) -> Self {
+        let root = std::env::temp_dir().join(format!("ccgui-lookup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("links")).unwrap();
+        let root = strip_verbatim(std::fs::canonicalize(&root).unwrap());
+        let links = fnm::MultishellScanner::new(root.join("links"), npm, |_| {});
+        let machine = Self {
+            known: vec![root.join("known")],
+            path: vec![root.join("path")],
+            links,
+            root,
+        };
+        machine.dir("known");
+        machine.dir("path");
+        machine
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        let dir = self.root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let file = self.root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    fn link(&self, name: &str, target: &str) {
+        let (link, target) = (self.root.join("links").join(name), self.dir(target));
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn hold_scan(&self) -> fnm::testing::PausedScan {
+        fnm::testing::PausedScan::new(&self.root.join("links"))
+    }
+
+    fn lookup(&self) -> Lookup {
+        Lookup {
+            known: self.known.clone(),
+            path: Some(std::env::join_paths(&self.path).unwrap()),
+            windows: true,
+            local_app_data: Some(self.root.join("local")),
+            links: Some(std::sync::Arc::clone(&self.links)),
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<PathBuf> {
+        self.lookup().find(name, None, None).unwrap()
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+const NODE_SHIM: &str = "@ECHO off\r\nSET \"_prog=node\"\r\n\"%_prog%\" \"%~dp0\\cli.js\" %*\r\n";
+
+/// Run `work` and report whether it returned while the scan was held.
+fn returns_during_scan<T: Send>(machine: &Machine, work: impl FnOnce() -> T + Send) -> (bool, T) {
+    let held = machine.hold_scan();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(work);
+        let started = Instant::now();
+        while !worker.is_finished() && started.elapsed() < Duration::from_millis(400) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let returned = worker.is_finished();
+        drop(held);
+        (returned, worker.join().unwrap())
+    })
+}
+
+#[test]
+fn only_a_script_that_lacks_node_waits_for_the_scan() {
+    // The same held scan for each: no dir has Node except behind a link.
+    for (name, text, waits) in [
+        ("known/claude.exe", "MZ", false),
+        // npm's wrapper around a native program names node_modules only.
+        (
+            "known/native.cmd",
+            "\"%~dp0\\node_modules\\@x\\cli\\bin\\cli.exe\" %*",
+            false,
+        ),
+        ("known/codex.cmd", NODE_SHIM, true),
+    ] {
+        let machine = Machine::new();
+        let bin = machine.file(name, text);
+        machine.file("node/node.exe", "MZ");
+        machine.link("shell", "node");
+        let node = machine.dir("node");
+        let lookup = machine.lookup();
+        let (returned, paths) = returns_during_scan(&machine, || {
+            lookup.child_paths(bin.to_str().unwrap(), None).unwrap()
+        });
+        assert_eq!(returned, !waits, "{name}");
+        assert_eq!(paths.contains(&node), waits, "{name}: {paths:?}");
+    }
+}
+
+#[test]
+fn a_script_next_to_node_or_with_node_known_does_not_wait() {
+    let machine = Machine::new();
+    let bin = machine.file("known/codex.cmd", NODE_SHIM);
+    machine.file("known/node.exe", "MZ");
+    let lookup = machine.lookup();
+    let (returned, before) = returns_during_scan(&machine, || {
+        lookup.child_paths(bin.to_str().unwrap(), None).unwrap()
+    });
+    assert!(returned);
+
+    // Nor does the PATH change once links are known: it would restart
+    // long-lived CLI processes for nothing.
+    machine.file("node/node.exe", "MZ");
+    machine.link("shell", "node");
+    machine.links.complete_dirs(Duration::ZERO, None).unwrap();
+    let after = lookup.child_paths(bin.to_str().unwrap(), None).unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn the_scan_never_changes_which_program_is_picked() {
+    let machine = Machine::new();
+    let on_path = machine.file("path/claude.exe", "MZ");
+    machine.file("node/claude.exe", "MZ");
+    machine.link("shell", "node");
+    let (returned, before) = returns_during_scan(&machine, || machine.find("claude"));
+    assert!(returned, "a program on the PATH needs no scan");
+    machine.links.complete_dirs(Duration::ZERO, None).unwrap();
+    assert_eq!(before, Some(on_path.clone()));
+    assert_eq!(machine.find("claude"), Some(on_path));
+    assert_eq!(machine.lookup().detect("claude"), CliDetection::Found);
+
+    // The link is the fallback, and well-known dirs still come first.
+    std::fs::remove_file(machine.root.join("path/claude.exe")).unwrap();
+    assert_eq!(
+        machine.find("claude"),
+        Some(machine.root.join("node").join("claude.exe"))
+    );
+    let known = machine.file("known/claude.exe", "MZ");
+    machine.file("path/claude.exe", "MZ");
+    assert_eq!(machine.find("claude"), Some(known));
+}
+
+#[test]
+fn the_desktop_codex_is_used_without_waiting_when_no_other_is_known() {
+    let machine = Machine::new();
+    let bundled = machine.file(
+        "local/OpenAI/Codex/bin/d4f3af0af09861c7/codex.exe",
+        "desktop",
+    );
+    machine.file("install/codex.cmd", "linked");
+    machine.link("1", "install");
+    let (returned, found) = returns_during_scan(&machine, || machine.find("codex"));
+    assert!(returned);
+    assert_eq!(found, Some(bundled.clone()));
+    // The end of the scan does not change the answer; a standalone CLI does.
+    assert!(machine.links.complete_dirs(Duration::ZERO, None).is_ok());
+    assert_eq!(machine.find("codex"), Some(bundled));
+    let standalone = machine.file("path/codex.exe", "standalone");
+    assert_eq!(machine.find("codex"), Some(standalone));
+}
+
+#[test]
+fn a_cli_installed_during_the_wait_is_found_by_that_lookup() {
+    let machine = Machine::new();
+    let held = machine.hold_scan();
+    std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| machine.find("claude"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!lookup.is_finished());
+        // The searched dirs stay the same; only a file is new.
+        let installed = machine.file("path/claude.exe", "MZ");
+        drop(held);
+        assert_eq!(lookup.join().unwrap(), Some(installed));
+    });
+}
+
+#[test]
+fn a_cancelled_lookup_returns_while_the_scan_goes_on() {
+    use std::sync::atomic::Ordering;
+    let machine = Machine::new();
+    machine.file("node/claude.exe", "MZ");
+    machine.link("shell", "node");
+    let held = machine.hold_scan();
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let stopped = scope.spawn(|| machine.lookup().find("claude", None, Some(&cancel)));
+        let other = scope.spawn(|| machine.find("claude"));
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(stopped.join().unwrap(), Err(Cancelled));
+        assert!(!other.is_finished());
+        drop(held);
+        assert!(other.join().unwrap().is_some());
+    });
+}
+
+#[test]
+fn detection_tells_searching_missing_and_failed_apart() {
+    let machine = Machine::new();
+    machine.file("node/claude.exe", "MZ");
+    machine.link("shell", "node");
+    let held = machine.hold_scan();
+    let lookup = machine.lookup();
+    assert_eq!(lookup.detect("claude"), CliDetection::Searching);
+    assert_eq!(lookup.detect("codex"), CliDetection::Searching);
+    drop(held);
+    machine
+        .links
+        .complete_dirs(MULTISHELL_RESCAN_INTERVAL, None)
+        .unwrap();
+    assert_eq!(lookup.detect("claude"), CliDetection::Found);
+    assert_eq!(lookup.detect("codex"), CliDetection::Missing);
+
+    let broken = Machine::new();
+    std::fs::remove_dir(broken.root.join("links")).unwrap();
+    std::fs::write(broken.root.join("links"), "x").unwrap();
+    broken.links.complete_dirs(Duration::ZERO, None).unwrap();
+    assert_eq!(broken.lookup().detect("codex"), CliDetection::Failed);
+}
+
+#[test]
+fn only_absolute_dirs_are_taken_from_the_environment() {
+    let absolute = std::env::temp_dir();
+    assert_eq!(absolute_dir(Some(absolute.clone().into())), Some(absolute));
+    for value in ["", "fnm", "./fnm", "../fnm"] {
+        assert_eq!(absolute_dir(Some(value.into())), None, "{value:?}");
+    }
+    assert_eq!(absolute_dir(None), None);
+}
+
+/// npm itself is only reachable through a link, and the CLI is in a custom
+/// npm prefix that nothing but that npm knows.
+#[cfg(windows)]
+#[test]
+fn a_custom_npm_prefix_is_found_through_a_linked_npm() {
+    let root = std::env::temp_dir().join(format!("ccgui-linked-npm-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("node")).unwrap();
+    std::fs::create_dir_all(root.join("custom prefix")).unwrap();
+    std::fs::create_dir_all(root.join("bait")).unwrap();
+    std::fs::write(root.join("node/node.exe"), "MZ").unwrap();
+    std::fs::write(
+        root.join("node/npm.cmd"),
+        "@echo off\r\necho %~dp0..\\custom prefix\r\n",
+    )
+    .unwrap();
+    // An npm without its Node is not an install.
+    std::fs::write(root.join("bait/npm.cmd"), "@echo off\r\necho C:\\bait\r\n").unwrap();
+    let dirs = [root.join("bait"), root.join("node")];
+    // Seeds without npm: `find_npm` also looks at the process PATH, which
+    // may have one, so ask the linked npm directly in that case.
+    let found = if find_npm(&[]).is_none() {
+        npm_from_links(&[], &dirs).map(|npm| npm.global_dir)
+    } else {
+        assert!(npm_from_links(&[], &dirs).is_none(), "a known npm wins");
+        npm_global_bin_dir_of(&dirs[1].join("npm.cmd"), &dirs)
+    };
+    let found = found.expect("npm must answer");
+    assert_eq!(
+        std::fs::canonicalize(found).unwrap(),
+        std::fs::canonicalize(root.join("custom prefix")).unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_cli_in_a_linked_npms_prefix_is_found_last() {
+    let machine = Machine::with_npm(|dirs| {
+        let install = dirs.first()?.clone();
+        let global_dir = install.with_file_name("prefix");
+        Some(fnm::LinkedNpm {
+            install,
+            global_dir,
+        })
+    });
+    machine.link("shell", "node");
+    let in_prefix = machine.file("prefix/claude.cmd", NODE_SHIM);
+    assert_eq!(machine.find("claude"), Some(in_prefix));
+    let linked = machine.file("node/claude.cmd", NODE_SHIM);
+    assert_eq!(machine.find("claude"), Some(linked));
 }

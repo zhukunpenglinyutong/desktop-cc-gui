@@ -26,6 +26,7 @@ fn model_catalog_wire_shape_keeps_authoritative_metadata_without_secrets() {
             engine: crate::engine::EngineInfo {
                 id: "codex".to_string(),
                 available: true,
+                detection: crate::engine::resolve::CliDetection::Found,
                 enabled: true,
                 supports_images: true,
                 supports_computer_use: false,

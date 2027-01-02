@@ -21,7 +21,7 @@ fn engine_bin_prefers_codex_home_bin() {
         "codexBin".to_string(),
         serde_json::Value::String(dir.join("gone.exe").to_string_lossy().into_owned()),
     );
-    assert_eq!(resolved_engine_bin(&settings, "codex"), Some(resolved));
+    assert_eq!(configured_engine_bin(&settings, "codex"), Some(resolved));
     // An explicit codexBin override still wins over $home/bin/codex.
     #[cfg(unix)]
     {

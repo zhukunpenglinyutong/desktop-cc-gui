@@ -500,7 +500,7 @@ async fn stop_during_launch_never_spawns_the_child_or_writes_a_prompt() {
     assert!(state.processes.kill("reserved-session"));
     drop(read);
     let result = pending.await;
-    assert_eq!(result.err().as_deref(), Some("send cancelled"));
+    assert_eq!(result.err().as_deref(), Some("CCGUI_SEND_CANCELLED"));
     assert!(state.processes.0.lock().unwrap().is_empty());
     assert!(!workspace.join("spawned").exists());
 }

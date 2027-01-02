@@ -374,6 +374,10 @@ async fn drive(
                 .map_err(|_| "Cannot verify isolated Codex home")?,
         );
     }
+    // Stopped before this task got to run: start nothing.
+    if killed.load(Ordering::SeqCst) {
+        return Err(CANCELLED.to_string());
+    }
     let mut spawned = spawn_app_server(command, &req.workspace)?;
     view.exit_unconfirmed = true;
     // The answer command writes a parked question's response on this same pipe,

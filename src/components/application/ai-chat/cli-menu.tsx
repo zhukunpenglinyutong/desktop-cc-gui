@@ -53,6 +53,8 @@ export interface MenuOption {
   available?: boolean;
   disabled?: boolean;
   disabledReason?: string;
+  /** Short note after the name, e.g. that the CLI is still being located. */
+  note?: string;
 }
 
 export interface ModelOption {
@@ -125,6 +127,11 @@ function EngineRow({
       <span className="text-body-medium text-text-primary">
         {CLI_DISPLAY_NAMES[option.id] ?? option.label}
       </span>
+      {option.note && (
+        <span className="min-w-0 truncate text-caption-1-regular text-text-tertiary" title={option.note}>
+          {option.note}
+        </span>
+      )}
       <span className="ml-auto flex shrink-0 items-center gap-1.5">
         {selected && (
           <span

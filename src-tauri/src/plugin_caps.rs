@@ -265,7 +265,7 @@ pub(crate) async fn plugin_exec_run(
     // After plugin env: shebang shims (`#!/usr/bin/env node`) need the same
     // search PATH find_cli_binary used, not a stale launchd PATH. A
     // plugin-supplied PATH keeps priority; the search dirs follow it.
-    command.env("PATH", merge_cli_search_path(plugin_path.as_deref()));
+    command.env("PATH", merge_cli_search_path(plugin_path.as_deref(), &bin_path));
     // Own process group (unix) so the timeout sweep below can take the
     // whole tree, not just the direct child.
     #[cfg(unix)]
@@ -362,7 +362,7 @@ pub(crate) async fn plugin_exec_spawn(
             if let Some(env) = env {
                 command.envs(env);
             }
-            command.env("PATH", merge_cli_search_path(plugin_path.as_deref()));
+            command.env("PATH", merge_cli_search_path(plugin_path.as_deref(), &bin_path));
             #[cfg(windows)]
             crate::engine::hide_console(&mut command);
             command
@@ -382,7 +382,7 @@ pub(crate) async fn plugin_exec_spawn(
             if let Some(env) = env {
                 command.envs(env);
             }
-            command.env("PATH", merge_cli_search_path(plugin_path.as_deref()));
+            command.env("PATH", merge_cli_search_path(plugin_path.as_deref(), &bin_path));
             #[cfg(windows)]
             crate::engine::hide_console(&mut command);
             let child = command

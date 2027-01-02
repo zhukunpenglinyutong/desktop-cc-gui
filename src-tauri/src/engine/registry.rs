@@ -233,7 +233,7 @@ impl ProcessRegistry {
                     && !token.load(std::sync::atomic::Ordering::SeqCst)
             })
             .cloned()
-            .ok_or("send cancelled")?;
+            .ok_or(super::SEND_CANCELLED)?;
         let result = complete(&mut entry);
         for pending in map
             .values_mut()

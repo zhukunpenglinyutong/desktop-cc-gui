@@ -376,7 +376,10 @@ function rejectTurn(
 ): false {
   const { context, pendingSend, hookRunId, key, priorRoutes, options } = turn;
   const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle, dropRunUsage } } = context;
-  if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
+  // Stopped before the message was handed over, possibly by another client:
+  // an outcome, not a failure to report.
+  const stopped = String(error).includes("CCGUI_SEND_CANCELLED");
+  if (pendingSend.cancelled || stopped) finishRunLifecycle(hookRunId, "cancelled");
   else finishRunLifecycle(hookRunId, "failed", String(error));
   settleLaunch();
   // An authoritative terminal event already completed this turn. Its
@@ -397,7 +400,7 @@ function rejectTurn(
   const ownsSend = !pendingSend.cancelled && (
     failedKey === key ? pendingSends.get(key) === pendingSend : nativeOwner
   );
-  if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+  if (!uncertain && (!ownsSend || stopped || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
     withdrawUnsent(turn, failedKey);
   }
   untrackRun(hookRunId);
@@ -407,14 +410,14 @@ function rejectTurn(
     if (!resumed) {
       set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
       patchSession(set, failedKey, {
-        error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
+        error: stopped ? null : sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
       });
       // A failed launch has no terminal event to drain its queue.
       void get().refreshSessionUsage(failedKey);
-      if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+      if (!stopped && !uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
         drainQueue(failedKey);
       }
-    } else if (uncertain || !options?.onStarted) {
+    } else if (!stopped && (uncertain || !options?.onStarted)) {
       patchSession(set, failedKey, { error: sendError, deliveryUncertain: uncertain });
     }
   }

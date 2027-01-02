@@ -226,6 +226,13 @@ fn install_services(app: &mut tauri::App, db: Arc<db::Db>) -> std::io::Result<()
     // confinement, so the Arc itself must be managed alongside.
     app.manage(Arc::clone(&db));
     let emitters = event_sink::BroadcastEmit::new(Arc::new(app.handle().clone()));
+    {
+        use event_sink::Emit;
+        let emitters = Arc::clone(&emitters);
+        engine::resolve::on_search_paths_changed(move || {
+            emitters.emit_json(event_sink::SEARCH_PATHS_CHANGED_EVENT, "null");
+        });
+    }
     let state = AppState {
         db,
         sink: event_sink::EventSink::new(emitters.clone()),

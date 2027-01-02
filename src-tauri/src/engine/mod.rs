@@ -98,6 +98,7 @@ mod question_reply;
 mod send;
 
 pub(crate) use agent_send::{mission_agent_send, plugin_agent_send, translate_text_send};
+use discovery::engine_bin_or_cancel;
 pub use discovery::engine_by_id;
 use discovery::list_engines_blocking;
 pub(crate) use discovery::{codex_home, engine_bin, engine_home};
@@ -107,7 +108,7 @@ use send::{codex_home_for_command, send_message_inner_with_sink};
 #[cfg(test)]
 use agent_send::plugin_agent_tools;
 #[cfg(test)]
-use discovery::resolved_engine_bin;
+use discovery::configured_engine_bin;
 #[cfg(test)]
 use launch::{ensure_plan_approval, honors_native_compact, workspace_extensions_for_launch};
 #[cfg(test)]
@@ -389,7 +390,9 @@ pub struct SendResult {
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
     pub id: String,
+    /// The CLI was found. [`Self::detection`] says why not.
     pub available: bool,
+    pub detection: resolve::CliDetection,
     /// False when the user disabled this CLI in settings; the UI hides it
     /// from pickers and history lists rather than erroring on launch.
     pub enabled: bool,
@@ -508,6 +511,18 @@ pub async fn send_message_inner(
     .await
 }
 
+/// Returned by a send that was stopped before its message was handed over.
+pub(crate) const SEND_CANCELLED: &str = "CCGUI_SEND_CANCELLED";
+
+/// Fails once the run was stopped. Every step that starts a process or hands
+/// over the message goes through this first.
+pub(crate) fn ensure_not_stopped(killed: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    if killed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(SEND_CANCELLED.into());
+    }
+    Ok(())
+}
+
 /// Pre-warm the single-instance `omp --mode acp` daemon (and optionally load
 /// an existing session via `session/resume`) while the user reads or composes.
 /// Never creates a user turn; safe to call on pending tabs, existing tabs, or
@@ -571,13 +586,14 @@ pub async fn prewarm_omp_session(
             None,
             false,
             false,
+            None,
         )?;
         let artifacts = send::LaunchArtifacts::take(&mut launch.built);
-        Ok(Some((launch, resolve::cli_search_path(), artifacts)))
+        Ok(Some((launch, artifacts)))
     })
     .await
     .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
-    let Some((mut launch, child_search_path, artifacts)) = prepared else {
+    let Some((mut launch, artifacts)) = prepared else {
         return Ok(());
     };
     drop(artifacts);
@@ -586,7 +602,7 @@ pub async fn prewarm_omp_session(
         launch.bin,
         &launch.req,
         &launch.built.command,
-        Some(child_search_path),
+        Some(launch.search_path),
     )?;
     state
         .omp_daemon
@@ -736,6 +752,8 @@ pub(crate) const PLAN_FEEDBACK_PLACEHOLDER: &str = "__CCGUI_PLAN_FEEDBACK__";
 
 #[cfg(test)]
 mod codex_home_bin_tests;
+#[cfg(all(test, windows))]
+mod launch_stop_tests;
 #[cfg(test)]
 mod launch_tests;
 #[cfg(test)]

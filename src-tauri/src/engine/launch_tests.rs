@@ -42,6 +42,7 @@ fn pi_link_and_real_path_sessions_survive_index_and_resume() {
                 None,
                 false,
                 false,
+                None,
             )
             .unwrap()
         };
@@ -165,6 +166,7 @@ fn channel_model_reaches_overlay_when_request_has_no_model() {
         None,
         false,
         false,
+        None,
     )
     .unwrap();
     assert_eq!(launch.req.model, None);

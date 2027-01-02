@@ -2,11 +2,13 @@ use super::*;
 
 /// Stdin payload writer: engines consuming stream-json stdin get the payload,
 /// then EOF (drop closes the pipe) — unless `keep_open`, where the handle is
-/// returned instead so control responses can follow on the same pipe.
+/// returned instead so control responses can follow on the same pipe. Nothing
+/// is written once the run was stopped.
 pub(crate) fn spawn_stdin_writer(
     child: &mut Child,
     payload: Option<String>,
     keep_open: bool,
+    killed: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<Arc<TokioMutex<Option<tokio::process::ChildStdin>>>> {
     if !keep_open {
         let Some(payload) = payload else {
@@ -14,6 +16,9 @@ pub(crate) fn spawn_stdin_writer(
         };
         if let Some(mut stdin) = child.stdin.take() {
             tokio::spawn(async move {
+                if super::super::ensure_not_stopped(&killed).is_err() {
+                    return;
+                }
                 let _ = stdin.write_all(payload.as_bytes()).await;
                 let _ = stdin.write_all(b"\n").await;
                 // drop closes stdin -> EOF
@@ -26,6 +31,9 @@ pub(crate) fn spawn_stdin_writer(
         let handle = Arc::clone(&keep);
         tokio::spawn(async move {
             let mut guard = handle.lock().await;
+            if super::super::ensure_not_stopped(&killed).is_err() {
+                return;
+            }
             if let Some(stdin) = guard.as_mut() {
                 let _ = stdin.write_all(payload.as_bytes()).await;
                 let _ = stdin.write_all(b"\n").await;

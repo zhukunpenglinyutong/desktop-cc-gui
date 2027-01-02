@@ -30,6 +30,15 @@ void listen<boolean>("dsh-host://changed", (event) => {
     );
   }
 });
+// The backend lists engines without waiting for a long CLI search. When that
+// search changes the answer (CLIs found, gone, or no longer "searching"), reuse
+// the config-change refresh (CLI_CONFIG_CHANGED_EVENT) so engines and their
+// models are listed again.
+void listen("engine://search-paths-changed", () => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("ccgui:cli-config-changed"));
+  }
+});
 
 // A relay change may emit only a relay event. Even when settings events
 // follow, the caller can start its next read-modify-write before delivery.

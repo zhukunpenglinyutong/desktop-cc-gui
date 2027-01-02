@@ -84,8 +84,9 @@ fn codex_bin_from_home(settings: &crate::settings::AppSettings) -> Option<String
         .is_file()
         .then(|| resolve::resolve_launchable_cli_binary(&candidate.to_string_lossy()))
 }
-/// List and launch must agree even when a saved path disappeared in an upgrade.
-pub(super) fn resolved_engine_bin(
+/// The path the user configured, if it is usable. List and launch must agree
+/// even when a saved path disappeared in an upgrade.
+pub(super) fn configured_engine_bin(
     settings: &crate::settings::AppSettings,
     engine_id: &str,
 ) -> Option<String> {
@@ -106,29 +107,48 @@ pub(super) fn resolved_engine_bin(
         }
     }
     if engine_id == "codex" {
-        if let Some(from_home) = codex_bin_from_home(settings) {
-            return Some(from_home);
-        }
+        return codex_bin_from_home(settings);
     }
-    resolve::find_cli_binary(cli_binary_name(engine_id), None)
-        .map(|path| path.to_string_lossy().into_owned())
+    None
 }
 
 pub(crate) fn engine_bin(settings: &crate::settings::AppSettings, engine_id: &str) -> String {
-    resolved_engine_bin(settings, engine_id)
-        .unwrap_or_else(|| cli_binary_name(engine_id).to_owned())
+    engine_bin_or_cancel(settings, engine_id, None)
+        .unwrap_or_else(|_| cli_binary_name(engine_id).to_owned())
+}
+
+/// [`engine_bin`] for a send: `cancel` ends a wait for the CLI search.
+pub(super) fn engine_bin_or_cancel(
+    settings: &crate::settings::AppSettings,
+    engine_id: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, resolve::Cancelled> {
+    if let Some(configured) = configured_engine_bin(settings, engine_id) {
+        return Ok(configured);
+    }
+    let name = cli_binary_name(engine_id);
+    Ok(resolve::find_cli_binary_or_cancel(name, cancel)?
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned()))
 }
 pub(super) fn list_engines_blocking() -> Vec<EngineInfo> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let config = crate::config::read_config().unwrap_or_default();
+    // Startup waits for this list, so a long link scan is not waited out: a CLI
+    // reported as `Searching` is settled by SEARCH_PATHS_CHANGED_EVENT.
+    let detect = resolve::cli_detector();
     crate::config::ENGINES
         .iter()
         .map(|id| {
             let engine = engine_by_id(id).expect("known engine");
-            let available = resolved_engine_bin(&settings, id).is_some();
+            let detection = match configured_engine_bin(&settings, id) {
+                Some(_) => resolve::CliDetection::Found,
+                None => detect(cli_binary_name(id)),
+            };
             EngineInfo {
                 id: id.to_string(),
-                available,
+                available: detection == resolve::CliDetection::Found,
+                detection,
                 enabled: config.section(id).and_then(|s| s.current.as_deref())
                     != Some(crate::config::DISABLED_PROVIDER_ID),
                 supports_images: engine.supports_images(),

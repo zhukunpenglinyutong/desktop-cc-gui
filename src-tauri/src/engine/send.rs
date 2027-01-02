@@ -19,10 +19,7 @@ struct ChatRun<'a> {
 
 impl ChatRun<'_> {
     fn check_active(&self) -> Result<(), String> {
-        if self.killed.load(Ordering::SeqCst) {
-            return Err("send cancelled".into());
-        }
-        Ok(())
+        ensure_not_stopped(&self.killed)
     }
 
     fn core(&self, followup: Option<registry::FollowupPrefs>) -> TurnCore {
@@ -107,6 +104,7 @@ pub(super) async fn send_message_inner_with_sink(
         key: run_id.clone(),
         killed: Arc::clone(&killed),
     };
+    let stopped = Arc::clone(&killed);
     let run = ChatRun {
         state,
         sink,
@@ -134,6 +132,15 @@ pub(super) async fn send_message_inner_with_sink(
         no_tools,
     )
     .await
+    // Whatever step a Stop surfaced in, the caller hears "stopped". The
+    // follow-up codes stay: they say what became of the live process.
+    .map_err(|error| {
+        if stopped.load(Ordering::SeqCst) && !error.starts_with("CCGUI_") {
+            SEND_CANCELLED.into()
+        } else {
+            error
+        }
+    })
 }
 /// Reserve a chat run id atomically before the first await: the placeholder
 /// owns the run's killed/reader_abort handles so Stop landing during launch
@@ -263,6 +270,7 @@ async fn send_reserved(
     let engine_for_launch = run.engine.clone();
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = parked.is_some();
+    let cancel = Arc::clone(&run.killed);
 
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
@@ -293,6 +301,7 @@ async fn send_reserved(
             allowed_tools,
             no_tools,
             wsl_tp.is_some(),
+            Some(&cancel),
         )?;
 
         // Hold cleanup in the blocking task's result too: it can complete
@@ -314,7 +323,6 @@ async fn send_reserved(
             wsl_tp,
             launch,
             artifacts,
-            child_search_path: resolve::cli_search_path(),
             slash_catalog,
         })
     })
@@ -365,7 +373,6 @@ struct PreparedSend {
     wsl_tp: Option<wsl_transport::WslTransport>,
     launch: Launch,
     artifacts: LaunchArtifacts,
-    child_search_path: std::ffi::OsString,
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
 }
 
@@ -384,6 +391,7 @@ async fn dispatch(
         // 只向登录 shell 查询当前引擎配置中的变量：PI 用 $VAR，OMP 用裸名字。
         // 只注入这次子进程；WSL 不带本机 env，跳过。
         pi_family_env::apply(&mut launch.built.command, engine).await;
+        run.check_active()?;
     }
     // Eligible local OMP turns run on the shared long-lived `omp --mode acp`
     // daemon: single process across sessions & workspaces, zero cold start on
@@ -394,7 +402,7 @@ async fn dispatch(
             launch.bin.clone(),
             &launch.req,
             &launch.built.command,
-            Some(prepared.child_search_path),
+            Some(launch.search_path.clone()),
         )?;
 
         return send_host_stream(run, prepared.launch, prepared.artifacts, Some(spec));
@@ -418,6 +426,8 @@ async fn dispatch(
     // without the extension have nothing to write it.
     if wsl_tp.is_none() && pi_family::loads_served_model_bridge(engine, &launch.req) {
         if let Some(path) = pi_family::prepare_served_models_file(&run.run_id) {
+            // The reader removes it; this covers a run that never gets one.
+            prepared.artifacts.files.push(path.clone());
             launch.engine_impl.set_served_models_file(&path);
             launch
                 .built
@@ -488,4 +498,29 @@ pub(super) fn codex_home_for_command(command: &Command) -> PathBuf {
         })
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(codex_home)
+}
+
+/// A run stopped after its registration, before its driver task got to run.
+#[cfg(all(test, windows))]
+pub(super) fn hand_to_stopped_driver(
+    state: &crate::AppState,
+    engine: &str,
+    run_id: &str,
+    mut launch: Launch,
+    omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
+) -> Result<SendResult, String> {
+    let (killed, reader_abort) =
+        reserve_chat_run(&state.processes, engine, None, run_id, false, None)?;
+    let run = ChatRun {
+        state,
+        sink: Arc::clone(&state.sink),
+        engine: engine.to_owned(),
+        run_id: run_id.to_owned(),
+        killed: Arc::clone(&killed),
+        reader_abort,
+    };
+    let artifacts = LaunchArtifacts::take(&mut launch.built);
+    let sent = send_host_stream(run, launch, artifacts, omp_daemon_spec);
+    killed.store(true, Ordering::SeqCst);
+    sent
 }

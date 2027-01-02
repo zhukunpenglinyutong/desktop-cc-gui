@@ -211,6 +211,26 @@ describe("resolveMissionExecution", () => {
     expect(resolution.source).toBe("default");
     expect(resolution.execution?.engine).toBe("codex");
   });
+
+  it("uses an engine still being located only when no other was found", () => {
+    const searching: EngineInfo = { ...CLAUDE, available: false, detection: "searching" };
+    chatState.engines = [searching, CODEX];
+    expect(resolveMissionExecution().execution?.engine).toBe("codex");
+    chatState.engines = [searching];
+    expect(resolveMissionExecution().execution?.engine).toBe("claude");
+    chatState.engines = [{ ...searching, detection: "missing" }];
+    expect(resolveMissionExecution().execution).toBeNull();
+  });
+
+  it("does not call a pinned engine unavailable before the lookup ends", () => {
+    const pinned = {
+      execution: { engine: "claude", workspacePath: "/w1", model: null, providerId: null, effort: null },
+    } as MissionFlow;
+    chatState.engines = [{ ...CLAUDE, available: false, detection: "searching" }];
+    expect(resolveMissionExecution(pinned).execution?.engine).toBe("claude");
+    chatState.engines = [{ ...CLAUDE, available: false, detection: "missing" }];
+    expect(resolveMissionExecution(pinned).invalidReason).toBe("engineUnavailable");
+  });
 });
 
 describe("startMissionRun execution plumbing", () => {

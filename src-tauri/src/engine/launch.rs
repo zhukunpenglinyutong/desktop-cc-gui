@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 /// 显式计划请求的能力门禁:计划审批是用户决策,能力不足必须报错,禁止
 /// 降级——auto/bypass、resolve_permission 的静默回退和自动批准参数
@@ -66,6 +67,8 @@ pub(super) fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 pub(super) struct Launch {
+    /// PATH for the CLI process: its own dirs plus where its interpreter is.
+    pub(super) search_path: std::ffi::OsString,
     pub(super) claude_signature: Option<[u8; 32]>,
     pub(super) comparison_model: Option<Option<String>>,
     pub(super) req: SendRequest,
@@ -230,6 +233,7 @@ pub(super) fn prepare_launch(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
     wsl: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Launch, String> {
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
@@ -297,15 +301,38 @@ pub(super) fn prepare_launch(
         }
         LaunchPurpose::OmpPrewarm => {}
     }
+    // Both searches can wait for a long scan. They come before anything is
+    // staged on disk, so a send stopped here leaves nothing behind.
+    let (bin, search_path) = if wsl {
+        remote_program(&settings, engine)
+    } else {
+        let bin = engine_bin_or_cancel(&settings, engine, cancel)?;
+        let search_path = resolve::cli_search_path_or_cancel(&bin, cancel)?;
+        (bin, search_path)
+    };
+    if let Some(cancel) = cancel {
+        ensure_not_stopped(cancel)?;
+    }
+
+    build_launch(engine, engine_impl, req, bin, search_path, channel)
+}
+
+/// The CLI of a remote workspace runs there, so a slow local search is not
+/// waited for.
+fn remote_program(
+    settings: &crate::settings::AppSettings,
+    engine: &str,
+) -> (String, std::ffi::OsString) {
+    static NO_WAIT: AtomicBool = AtomicBool::new(true);
     // Remote Codex runs inside the distro. A local codex.exe or cmd wrapper
     // would otherwise become the command name on the other side of SSH.
-    let bin = if wsl && engine == "codex" {
+    let bin = if engine == "codex" {
         "codex".to_owned()
     } else {
-        engine_bin(&settings, engine)
+        engine_bin_or_cancel(settings, engine, Some(&NO_WAIT))
+            .unwrap_or_else(|_| cli_binary_name(engine).to_owned())
     };
-
-    build_launch(engine, engine_impl, req, bin, channel)
+    (bin, std::env::var_os("PATH").unwrap_or_default())
 }
 
 fn build_launch(
@@ -313,6 +340,7 @@ fn build_launch(
     engine_impl: Box<dyn Engine>,
     req: SendRequest,
     bin: String,
+    search_path: std::ffi::OsString,
     channel: LaunchChannel,
 ) -> Result<Launch, String> {
     let wsl = req.wsl;
@@ -379,6 +407,7 @@ fn build_launch(
         None
     };
     Ok(Launch {
+        search_path,
         claude_signature,
         comparison_model,
         req,

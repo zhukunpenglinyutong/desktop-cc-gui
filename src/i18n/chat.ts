@@ -847,6 +847,8 @@ export function chatMessages(text: Localize) {
     backToTop: text("回到顶部", "Back to top", "맨 위로"),
     backToBottom: text("回到底部", "Back to bottom", "맨 아래로"),
     engineNotInstalled: text("未安装或未加入 PATH", "Not installed or not on PATH", "설치되지 않았거나 PATH에 없음"),
+    engineSearching: text("正在查找…", "Searching…", "찾는 중…"),
+    engineSearchFailed: text("查找失败，发送时重试", "Search failed, retried on send", "찾기 실패, 보낼 때 재시도"),
     noEngineEnabled: text("未启用 CLI，点击前往设置", "No CLI enabled — open settings", "활성화된 CLI 없음 — 설정 열기"),
     sendBlockedNoSession: text(
       "先在侧栏新建一个会话，才能发送消息",

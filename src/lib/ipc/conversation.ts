@@ -168,7 +168,12 @@ export interface SessionFileDocument {
 
 export interface EngineInfo {
   id: string;
+  /** The CLI was found on this machine. */
   available: boolean;
+  /** Why `available` is false: "searching" ends with an
+   *  `engine://search-paths-changed` event, "failed" means some locations
+   *  could not be read. Absent on older hosts. See engine-availability.ts. */
+  detection?: "found" | "searching" | "missing" | "failed";
   /** False when the user disabled this CLI in settings — hidden from the
    * picker and history lists; running sessions are unaffected. */
   enabled: boolean;

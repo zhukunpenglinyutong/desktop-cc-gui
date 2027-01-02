@@ -524,6 +524,18 @@ describe("workspace default engine", () => {
   });
 
   it.each([
+    ["searching", true],
+    ["failed", true],
+    ["missing", false],
+  ] as const)("opens a new chat with the default engine while its lookup is %s: %s", (detection, opens) => {
+    const store = useChatStore.getState();
+    useChatStore.setState({ engines: [{ ...store.engines[0]!, enabled: true, available: false, detection }] });
+    store.startNewChat(WS);
+    expect(useChatStore.getState().active?.engine).toBe(opens ? "codex" : undefined);
+    expect(useChatStore.getState().unavailableNewChat === null).toBe(opens);
+  });
+
+  it.each([
     [false, true, null, false],
     [true, false, null, false],
     [true, false, ["codex"], true],

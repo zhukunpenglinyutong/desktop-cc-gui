@@ -122,6 +122,7 @@ fn engine_info_exposes_computer_use_support_under_its_camel_case_key() {
     let info = EngineInfo {
         id: "claude".into(),
         available: true,
+        detection: resolve::CliDetection::Searching,
         enabled: true,
         plan: PlanApproval::Legacy,
         supports_images: true,
@@ -134,5 +135,6 @@ fn engine_info_exposes_computer_use_support_under_its_camel_case_key() {
     let json = serde_json::to_value(&info).expect("EngineInfo serializes");
     assert_eq!(json["supportsComputerUse"], serde_json::json!(true));
     assert_eq!(json["supportsMemory"], serde_json::json!(true));
+    assert_eq!(json["detection"], serde_json::json!("searching"));
     assert!(json.get("supports_computer_use").is_none());
 }

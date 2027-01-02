@@ -188,8 +188,14 @@ mod tests {
     fn installed_after_first_lookup_wins_without_making_desktop_a_shared_search_dir() {
         let app = Install::new();
         let desktop = app.write("d4f3af0af09861c7/codex.exe", 5);
-        let extra =
-            super::super::build_windows_extra_search_paths(None, None, Some(&app.0), None, None);
+        let extra = super::super::build_windows_extra_search_paths(
+            None,
+            None,
+            Some(&app.0),
+            None,
+            None,
+            &[],
+        );
         assert!(!extra.iter().any(|dir| dir.starts_with(app.bin())));
         let find_now = || find(Some(&app.0), extra.clone());
         assert_eq!(find_now(), Some(desktop.clone()));

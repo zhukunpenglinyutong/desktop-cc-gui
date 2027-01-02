@@ -526,6 +526,8 @@ async fn turn_inner(
     command
         .args(model_launch_args(requested_model))
         .args(effort_launch_args(req.effort.as_deref()));
+    // Stopped before this task got to run: start nothing.
+    super::ensure_not_stopped(killed)?;
     let mut spawned = spawn_piped_acp(&mut command, bin, &req.workspace)?;
     spawned.acp.qoder_login = QoderLoginWatch::Watching;
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;

@@ -7,6 +7,7 @@ import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { cx } from "@/utils/cx";
 import { useDismissOnOutsidePress } from "@/utils/use-dismiss-on-outside-press";
 import { useChatStore } from "@/features/chat/store";
+import { detectionNoteKey, mayBeInstalled } from "@/lib/engine-availability";
 import { ipc, type EngineCatalog, type EngineInfo, type Workspace } from "@/lib/ipc";
 import { resolveMissionExecution, type MissionExecutionInvalidReason } from "../runtime";
 import { useMissionStore } from "../store";
@@ -56,7 +57,7 @@ function useFlowExecution(flow: MissionFlow) {
   );
   const effective = resolution.execution;
   const usableEngines = useMemo(
-    () => engines.filter((info) => info.available && info.enabled),
+    () => engines.filter((info) => mayBeInstalled(info) && info.enabled),
     [engines],
   );
   const pinned = flow.execution !== null && flow.execution !== undefined;
@@ -301,11 +302,15 @@ function ExecutionPopover({
               })
             }
           >
-            {engines.map((info) => (
-              <option key={info.id} value={info.id}>
-                {engineDisplayName(info.id)}
-              </option>
-            ))}
+            {engines.map((info) => {
+              const noteKey = detectionNoteKey(info);
+              return (
+                <option key={info.id} value={info.id}>
+                  {engineDisplayName(info.id)}
+                  {noteKey && ` · ${t(noteKey)}`}
+                </option>
+              );
+            })}
           </select>
         </label>
 

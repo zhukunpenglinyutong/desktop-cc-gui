@@ -77,6 +77,7 @@ async fn configure_command(
         // v1.0.0 switched codex to `codex exec --json`: a CLI that predates
         // the exec transport exits 1 before any event, surfacing as a bare
         // "exit code: 1" banner. Fail fast with an actionable message.
+        run.check_active()?;
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(command).await;
 
@@ -110,7 +111,7 @@ async fn configure_command(
     // find the interpreter. Same dirs find_cli_binary searched; appended
     // after the process PATH, so normal resolution order is unchanged.
     // Harmless for the WSL/ssh-wrapped command (local env doesn't cross).
-    command.env("PATH", &prepared.child_search_path);
+    command.env("PATH", &launch.search_path);
 
     let signature = (engine == "codebuddy"
         && wsl_tp.is_none()
@@ -141,6 +142,7 @@ async fn resume_codebuddy(
         Some((resume, idle.exited.clone()))
     });
     if let Some((resume, mut exited)) = idle {
+        run.check_active()?;
         if let (Some(resume), Some(payload)) = (resume, launch.built.stdin_payload.as_ref()) {
             let (accept, accepted) = tokio::sync::oneshot::channel();
             let turn = codebuddy::ResumeTurn {
@@ -216,6 +218,7 @@ fn spawn_registered(run: &ChatRun<'_>, launch: &mut Launch) -> Result<SpawnedChi
                 &mut child,
                 launch.built.stdin_payload.take(),
                 launch.built.keep_stdin_open,
+                Arc::clone(&run.killed),
             );
             let child = Arc::new(TokioMutex::new(child));
             entry.child = Some(Arc::clone(&child));

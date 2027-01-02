@@ -23,6 +23,7 @@ import {
   useCliNavOrder,
   writeCliNavOrder,
 } from "@/lib/cli-nav-order";
+import { mayBeInstalled } from "@/lib/engine-availability";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { settingsSearchEntries } from "./settings-search";
 // Side-effect import: registers all builtin sections into settingsRegistry
@@ -128,7 +129,8 @@ function cliGroups(
   t: TFunction,
 ): RailGroup[] {
   const enabled = new Set(engines.filter((engine) => engine.enabled).map((engine) => engine.id));
-  const available = new Set(engines.filter((engine) => engine.available).map((engine) => engine.id));
+  // A CLI still being searched for stays in the main rail.
+  const available = new Set(engines.filter(mayBeInstalled).map((engine) => engine.id));
   const active: RailItems = [];
   const missing: RailItems = [];
   const disabled: RailItems = [];
