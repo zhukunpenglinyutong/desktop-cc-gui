@@ -32,6 +32,11 @@ pub(super) async fn run_git(
     cancel: Option<&Arc<CreationCancel>>,
 ) -> Result<(GitOutput, bool), String> {
     let mut command = Command::new("git");
+    // Only this command needs stable diagnostic matching for the localized
+    // unmerged-branch explanation. Other commands keep the user's locale.
+    if args.starts_with(&["branch", "-d"]) {
+        command.env("LC_ALL", "C");
+    }
     command
         .arg("-C")
         .arg(repo)

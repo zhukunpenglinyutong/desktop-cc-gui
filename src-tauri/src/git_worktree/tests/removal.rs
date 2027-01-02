@@ -20,6 +20,7 @@ async fn deletion_checks_the_reviewed_revision_and_requires_consent_to_discard_c
             false,
             review,
             false,
+            false,
         )
     };
     let clean = inspect().await.unwrap();
@@ -95,6 +96,10 @@ async fn ordinary_removal_requires_a_durable_ref_for_detached_commits() {
     .unwrap();
     assert_eq!(before.status.branch, "HEAD");
     assert!(before.head_saved);
+    assert!(serde_json::to_value(&before)
+        .unwrap()
+        .get("branchMerge")
+        .is_none());
     let oid = commit_file(
         &git2::Repository::open(&target).unwrap(),
         &target,
@@ -112,6 +117,7 @@ async fn ordinary_removal_requires_a_durable_ref_for_detached_commits() {
         None,
         false,
         Some(before.revision),
+        false,
         false,
     )
     .await
@@ -186,7 +192,8 @@ async fn confirmed_removal_after_checkout_keeps_both_branches() {
         Some(args.branch),
         true,
         Some(review.revision),
-        true
+        true,
+        false,
     )
     .await
     .is_err());
@@ -232,6 +239,7 @@ async fn lost_registration_cannot_authorize_recursive_deletion() {
         false,
         None,
         false,
+        false,
     )
     .await;
     assert!(result.is_err());
@@ -252,6 +260,7 @@ async fn remove_path(repo_dir: &Path, target: &Path) -> Result<WorktreeRemoveRes
         false,
         None,
         false,
+        false,
     )
     .await
 }
@@ -264,7 +273,7 @@ async fn force_remove_path(repo_dir: &Path, target: &Path) -> Result<WorktreeRem
         Ok(review) => review.revision().to_owned(),
         Err(_) => "invalid".to_string(),
     };
-    remove_worktree(None, repo, path, None, false, Some(revision), true).await
+    remove_worktree(None, repo, path, None, false, Some(revision), true, false).await
 }
 
 #[tokio::test]
@@ -272,7 +281,7 @@ async fn locked_worktree_requires_explicit_force() {
     let scratch = Scratch::new();
     let repo_dir = scratch.join("repo");
     std::fs::create_dir_all(&repo_dir).unwrap();
-    init_repo(&repo_dir);
+    let repo = init_repo(&repo_dir);
     let target = scratch.join("wt-locked");
     run_create(
         None,
@@ -283,6 +292,12 @@ async fn locked_worktree_requires_explicit_force() {
     )
     .await
     .unwrap();
+    let tip = commit_file(
+        &git2::Repository::open(&target).unwrap(),
+        &target,
+        "file",
+        "review",
+    );
     std::fs::write(target.join("work.txt"), "unsaved\n").unwrap();
     let (out, _) = run_git(
         &repo_dir,
@@ -300,6 +315,18 @@ async fn locked_worktree_requires_explicit_force() {
     let review = strict_removal_status(repo_path.clone(), path.clone())
         .await
         .unwrap();
+    assert!(remove_worktree(
+        None,
+        repo_path.clone(),
+        path.clone(),
+        Some("locked-branch".into()),
+        true,
+        Some(review.revision.clone()),
+        false,
+        true,
+    )
+    .await
+    .is_err());
     let remove = |revision| {
         remove_worktree(
             None,
@@ -309,6 +336,7 @@ async fn locked_worktree_requires_explicit_force() {
             false,
             revision,
             true,
+            false,
         )
     };
     assert_eq!(remove(None).await.unwrap_err(), "WORKTREE_CHANGED");
@@ -320,6 +348,7 @@ async fn locked_worktree_requires_explicit_force() {
     assert!(target.join("notes").is_file());
     force_remove_path(&repo_dir, &target).await.unwrap();
     assert!(!target.exists());
+    assert_eq!(repo.refname_to_id("refs/heads/locked-branch").unwrap(), tip);
 }
 
 #[tokio::test]
@@ -477,6 +506,7 @@ async fn relative_worktree_path_is_rejected() {
         false,
         None,
         false,
+        false,
     )
     .await
     .unwrap_err();
@@ -516,13 +546,266 @@ async fn merge_check_follows_reachability_from_base_and_never_force_deletes() {
         true,
         None,
         false,
+        false,
     )
     .await
     .unwrap();
     assert!(!target.exists());
     assert!(!result.branch_deleted);
-    assert!(result.branch_kept_reason.is_some());
+    assert_eq!(result.branch_kept_reason, Some("unknown"));
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["branchKeptDetail"],
+        serde_json::json!({"kind": "unmerged", "base": "master"})
+    );
     assert_eq!(repo.refname_to_id("refs/heads/feature").unwrap(), tip);
+}
+
+#[tokio::test]
+async fn deletion_preflight_uses_the_resolved_upstream_or_the_parent_head() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    let repo = init_repo(&root);
+    let target = scratch.join("feature");
+    let args = create_args(&root, "feature", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let tip = commit_file(
+        &git2::Repository::open(&target).unwrap(),
+        &target,
+        "file",
+        "review",
+    );
+    let inspect = || strict_removal_status(args.repo_path.clone(), args.worktree_path.clone());
+    let fallback = serde_json::json!({"base": "master", "merged": false});
+    assert_eq!(
+        serde_json::to_value(inspect().await.unwrap()).unwrap()["branchMerge"],
+        fallback
+    );
+
+    // Only the local remote-tracking ref contains the new commit. No network access.
+    repo.remote("origin", root.to_str().unwrap()).unwrap();
+    let mut upstream = repo
+        .reference("refs/remotes/origin/main", tip, false, "test")
+        .unwrap();
+    repo.find_branch("feature", git2::BranchType::Local)
+        .unwrap()
+        .set_upstream(Some("origin/main"))
+        .unwrap();
+    let tracked = inspect().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&tracked).unwrap()["branchMerge"],
+        serde_json::json!({"base": "origin/main", "merged": true})
+    );
+    upstream.delete().unwrap();
+    let gone = inspect().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&gone).unwrap()["branchMerge"],
+        fallback
+    );
+    assert_ne!(gone.revision, tracked.revision);
+    repo.reference("refs/remotes/origin/main", tip, false, "restore")
+        .unwrap();
+    let result = remove_worktree(
+        None,
+        args.repo_path,
+        args.worktree_path,
+        Some(args.branch),
+        true,
+        Some(tracked.revision),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(result.branch_deleted);
+    assert_eq!(repo.refname_to_id("refs/remotes/origin/main").unwrap(), tip);
+}
+
+#[tokio::test]
+async fn force_branch_deletion_requires_consent_bound_to_the_unmerged_tip_and_base() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    let repo = init_repo(&root);
+    let target = scratch.join("review");
+    let args = create_args(&root, "review", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let inspect = || strict_removal_status(args.repo_path.clone(), args.worktree_path.clone());
+    let force = |branch: &str, delete, revision, directory_force| {
+        remove_worktree(
+            None,
+            args.repo_path.clone(),
+            args.worktree_path.clone(),
+            Some(branch.into()),
+            delete,
+            revision,
+            directory_force,
+            true,
+        )
+    };
+    let merged = inspect().await.unwrap();
+    assert_eq!(
+        force("review", true, Some(merged.revision), false)
+            .await
+            .unwrap_err(),
+        "WORKTREE_CHANGED"
+    );
+    let linked = git2::Repository::open(&target).unwrap();
+    commit_file(&linked, &target, "local", "first");
+    let reviewed = inspect().await.unwrap().revision;
+    for (branch, delete, revision, directory_force) in [
+        ("review", true, None, false),
+        ("review", false, Some(reviewed.clone()), false),
+        ("master", true, Some(reviewed.clone()), false),
+        ("review", true, Some(reviewed.clone()), true),
+    ] {
+        assert_eq!(
+            force(branch, delete, revision, directory_force)
+                .await
+                .unwrap_err(),
+            "WORKTREE_CHANGED"
+        );
+    }
+    let tip = commit_file(&linked, &target, "local", "new edits");
+    drop(linked);
+    assert_eq!(
+        force("review", true, Some(reviewed), false)
+            .await
+            .unwrap_err(),
+        "WORKTREE_CHANGED"
+    );
+    let before_base_change = inspect().await.unwrap().revision;
+    commit_file(&repo, &root, "other", "new baseline");
+    assert_eq!(
+        force("review", true, Some(before_base_change), false)
+            .await
+            .unwrap_err(),
+        "WORKTREE_CHANGED"
+    );
+    assert_eq!(repo.refname_to_id("refs/heads/review").unwrap(), tip);
+    assert!(target.join("local").is_file());
+
+    let fresh = inspect().await.unwrap();
+    let mut config = repo.config().unwrap();
+    config
+        .set_str("branch.review.description", "old review")
+        .unwrap();
+    config
+        .set_str("branch.review.other.description", "other branch")
+        .unwrap();
+    let result = force("review", true, Some(fresh.revision), false)
+        .await
+        .unwrap();
+    assert!(result.branch_deleted);
+    assert!(result.branch_kept_reason.is_none());
+    assert!(!target.exists());
+    assert!(repo.find_branch("review", git2::BranchType::Local).is_err());
+    assert!(repo.find_branch("master", git2::BranchType::Local).is_ok());
+    assert!(config.get_string("branch.review.description").is_err());
+    assert_eq!(
+        config
+            .get_string("branch.review.other.description")
+            .unwrap(),
+        "other branch"
+    );
+}
+
+#[tokio::test]
+async fn branch_lock_error_does_not_hide_successful_worktree_removal() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    let repo = init_repo(&root);
+    let target = scratch.join("review");
+    let args = create_args(&root, "review", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let review = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+        .await
+        .unwrap();
+    std::fs::write(repo.path().join("refs/heads/review.lock"), "").unwrap();
+    let result = remove_worktree(
+        None,
+        args.repo_path,
+        args.worktree_path,
+        Some(args.branch),
+        true,
+        Some(review.revision),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!target.exists());
+    assert!(!result.branch_deleted);
+    assert!(repo.find_branch("review", git2::BranchType::Local).is_ok());
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["branchKeptDetail"]["kind"], "git_error");
+    assert!(value["branchKeptDetail"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("review.lock"));
+}
+
+#[tokio::test]
+async fn force_branch_deletion_reports_another_checkout_that_appeared_after_review() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    let repo = init_repo(&root);
+    let target = scratch.join("review");
+    let args = create_args(&root, "review", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let tip = commit_file(
+        &git2::Repository::open(&target).unwrap(),
+        &target,
+        "file",
+        "review",
+    );
+    let review = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+        .await
+        .unwrap();
+    let other = scratch.join("other review");
+    let (out, _) = run_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--force",
+            other.to_str().unwrap(),
+            "review",
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{}", out.stderr);
+    let result = remove_worktree(
+        None,
+        args.repo_path,
+        args.worktree_path,
+        Some(args.branch),
+        true,
+        Some(review.revision),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!target.exists());
+    assert!(!result.branch_deleted);
+    assert_eq!(result.branch_kept_reason, Some("checked_out_elsewhere"));
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["branchKeptDetail"]["kind"], "checked_out_elsewhere");
+    assert!(discovery::same_path(
+        value["branchKeptDetail"]["path"].as_str().unwrap(),
+        other.to_str().unwrap()
+    ));
+    assert!(other.join("file").is_file());
+    assert_eq!(repo.refname_to_id("refs/heads/review").unwrap(), tip);
 }
 
 #[tokio::test]
@@ -571,6 +854,7 @@ async fn force_removal_preserves_a_replacement_checkout_at_the_reviewed_path() {
         false,
         Some(before.revision),
         true,
+        false,
     )
     .await;
     assert_eq!(result.unwrap_err(), "WORKTREE_CHANGED");
@@ -617,10 +901,83 @@ async fn broken_index_requires_a_fresh_directory_review_and_detects_nested_chang
         false,
         Some(revision),
         true,
+        false,
     )
     .await;
     assert_eq!(result.unwrap_err(), "WORKTREE_CHANGED");
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "more edits");
     force_remove_path(&root, &target).await.unwrap();
     assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn force_branch_deletion_preserves_detached_rebase_and_bisect_targets() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    let repo = init_repo(&root);
+    let other = scratch.join("other");
+    let (out, _) = run_git(
+        &root,
+        &["worktree", "add", "--detach", other.to_str().unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(out.status.success());
+    let linked = git2::Repository::open(&other).unwrap();
+    for (i, file) in [
+        "BISECT_START",
+        "rebase-apply/head-name",
+        "rebase-merge/head-name",
+        "rebase-merge/update-refs",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let target = scratch.join("review");
+        let name = format!("review-{i}");
+        let args = create_args(&root, &name, &target);
+        run_create(None, None, "create", &args, &cancel_handle())
+            .await
+            .unwrap();
+        let tip = commit_file(
+            &git2::Repository::open(&target).unwrap(),
+            &target,
+            "file",
+            "review",
+        );
+        let review = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+            .await
+            .unwrap();
+        let admin = linked.path().join(file);
+        std::fs::create_dir_all(admin.parent().unwrap()).unwrap();
+        let marker = match *file {
+            "BISECT_START" => format!("{name}\n"),
+            "rebase-merge/update-refs" => format!("refs/heads/{name}\n{tip}\n{tip}\n"),
+            _ => format!("refs/heads/{name}\n"),
+        };
+        std::fs::write(&admin, marker).unwrap();
+        let result = remove_worktree(
+            None,
+            args.repo_path,
+            args.worktree_path,
+            Some(name.clone()),
+            true,
+            Some(review.revision),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.branch_kept_reason,
+            Some("checked_out_elsewhere"),
+            "{file}"
+        );
+        assert_eq!(
+            repo.refname_to_id(&format!("refs/heads/{name}")).unwrap(),
+            tip
+        );
+        std::fs::remove_file(admin).unwrap();
+    }
 }

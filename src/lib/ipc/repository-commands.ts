@@ -1,12 +1,17 @@
 import { invoke } from "../transport";
 import type {
-  WorktreeInfo, WorktreeCreateArgs, WorktreeRemoveResult, PrPreview, GitStatus, GitImageDiff, GitCommitExpectation,
+  WorktreeInfo, WorktreeCreateArgs, WorktreeRemoveResult, WorktreeBranchMerge, PrPreview, GitStatus, GitImageDiff, GitCommitExpectation,
   RepositorySummary, WorkspaceOwner, FileTreeColor, GitTreeLevel, GitTreeStatus, BranchInfo,
 } from "./workspace";
 
 /** A directory-only review can never authorize deleting a branch. */
 type WorktreeRemovalReview =
-  | (GitStatus & { head: string; headSaved: boolean; revision: string })
+  | (GitStatus & {
+      head: string;
+      headSaved: boolean;
+      revision: string;
+      branchMerge?: WorktreeBranchMerge;
+    })
   | { revision: string; branch?: never };
 
 export const repositoryCommands = {
@@ -61,7 +66,7 @@ export const repositoryCommands = {
     worktreePath: string,
     branch: string | null,
     deleteBranch: boolean,
-    options: { reviewedRevision?: string; expectUnregistered: boolean; force: boolean },
+    options: { reviewedRevision?: string; expectUnregistered: boolean; force: boolean; forceDeleteBranch?: boolean },
   ) =>
     invoke<WorktreeRemoveResult>("git_worktree_remove", {
       ...options,

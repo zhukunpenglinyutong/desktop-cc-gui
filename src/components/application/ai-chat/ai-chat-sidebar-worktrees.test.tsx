@@ -121,9 +121,9 @@ async function openExternalMenu(entry: WorktreeInfo) {
   const list = vi.spyOn(ipc, "gitWorktreeList").mockResolvedValue([main, entry]);
   const status = vi.spyOn(ipc, "gitWorktreeRemovalStatus").mockResolvedValue({
     branch: entry.branch ?? "HEAD", head: entry.head, headSaved: true, revision: "reviewed",
+    branchMerge: entry.branch ? { base: "develop", merged: true } : undefined,
     staged: [], unstaged: [], untracked: [{ path: "notes.md", status: "?" }],
   });
-  vi.spyOn(ipc, "gitBranchMerged").mockResolvedValue(true);
   const remove = vi.spyOn(ipc, "gitWorktreeRemove").mockResolvedValue({ orphanDirectory: false, branchDeleted: false });
   const add = vi.spyOn(ipc, "addWorktreeWorkspace");
   const unregister = vi.spyOn(ipc, "removeWorkspace");
@@ -197,6 +197,29 @@ it("外部 Worktree 取消不改登记，删除失败可重试且默认保留本
   expect(useChatStore.getState().actionError).toBeNull();
   expect(add).not.toHaveBeenCalled();
   expect(unregister).not.toHaveBeenCalled();
+});
+
+it("外部 Worktree 未合并时取消强删不写入，再次打开需重新勾选", async () => {
+  const entry = checkout("/trees/pr", "feature/pr");
+  const { item, row, status, remove } = await openExternalMenu(entry);
+  status.mockResolvedValue({
+    branch: "feature/pr", head: entry.head, headSaved: true, revision: "external",
+    branchMerge: { base: "develop", merged: false }, staged: [], unstaged: [], untracked: [],
+  });
+  const checkbox = () => document.querySelector<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!;
+  await act(async () => item.click());
+  await act(async () => checkbox().click());
+  await act(async () => dialogButton("common.cancel").click());
+  expect(remove).not.toHaveBeenCalled();
+  await rightClick(row);
+  await act(async () => menuItem(openMenu(), "worktree.deleteWorktree").click());
+  expect(checkbox().checked).toBe(false);
+  await act(async () => checkbox().click());
+  await act(async () => dialogButton("worktree.deleteSubmitWithForcedBranch").click());
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(
+    "/app", "/trees/pr", "feature/pr", true,
+    { reviewedRevision: "external", expectUnregistered: true, force: false, forceDeleteBranch: true },
+  ));
 });
 
 it("外部 Worktree 已锁定时右键仍可删除，弹窗说明锁定原因", async () => {

@@ -178,6 +178,7 @@ async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease
         false,
         Some(review.revision.clone()),
         true,
+        false,
     )
     .await;
     assert_eq!(forced.unwrap_err(), "WORKTREE_CHANGED");
@@ -188,6 +189,7 @@ async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease
         Some(args.branch),
         false,
         Some(review.revision),
+        false,
         false,
     )
     .await;

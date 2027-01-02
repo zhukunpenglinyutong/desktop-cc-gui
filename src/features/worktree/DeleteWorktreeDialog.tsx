@@ -8,7 +8,7 @@ import { Button } from "@/components/base/buttons/button";
 import { Checkbox } from "@/components/base/checkbox/checkbox";
 import { sessionKey, useChatStore } from "@/features/chat/store";
 import { useTerminalStore } from "@/features/terminal/store";
-import { ipc, worktreeMetaOf, type Workspace, type WorktreeInfo } from "@/lib/ipc";
+import { ipc, worktreeMetaOf, type Workspace, type WorktreeBranchMerge, type WorktreeInfo } from "@/lib/ipc";
 import { dirNameOf } from "./pr-input";
 import { useWorktreeStore } from "./store";
 import { checkoutPaths, refreshWorktreeList, worktreePathKey } from "./use-worktree-list";
@@ -24,8 +24,8 @@ interface Preflight {
   /** 前两个有变更的文件名（行内示例）。 */
   samples: string[];
   unpushed?: number;
-  /** null = 无分支或无法核实合并状态，保留分支。 */
-  merged: boolean | null;
+  branchMerge?: WorktreeBranchMerge;
+  checkedOutAt?: string;
   /** git lock 原因（"" = locked 但无理由）；null = 未锁定。 */
   locked: string | null;
 }
@@ -34,8 +34,6 @@ interface Preflight {
 function useDeletePreflight(
   workspacePath: string,
   repoPath: string | undefined,
-  branch: string | null,
-  baseRef: string,
   expectedHead?: string,
 ): Preflight | null {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
@@ -44,19 +42,17 @@ function useDeletePreflight(
     if (!repoPath) return;
     let cancelled = false;
     void (async () => {
-      const [statusRes, mergedRes, listRes] = await Promise.allSettled([
+      const [statusRes, listRes] = await Promise.allSettled([
         ipc.gitWorktreeRemovalStatus(repoPath, workspacePath),
-        branch ? ipc.gitBranchMerged(repoPath, branch, baseRef) : Promise.resolve(null),
         ipc.gitWorktreeList(repoPath),
       ]);
       if (cancelled) return;
       const review = statusRes.status === "fulfilled" ? statusRes.value : null;
       const status = review?.branch !== undefined ? review : null;
       const files = status ? [...status.staged, ...status.unstaged, ...status.untracked] : [];
-      const entry =
-        listRes.status === "fulfilled" && listRes.value
-          ? listRes.value.find((w) => checkoutPaths(w).includes(worktreePathKey(workspacePath)))
-          : undefined;
+      const entries = listRes.status === "fulfilled" ? listRes.value : undefined;
+      const key = worktreePathKey(workspacePath);
+      const entry = entries?.find((w) => checkoutPaths(w).includes(key));
       const verified = status?.revision && entry?.head && !entry.isMain && !entry.prunable &&
         status.head === entry.head && status.branch === (entry.branch ?? "HEAD") &&
         (expectedHead === undefined || expectedHead === entry.head);
@@ -68,14 +64,15 @@ function useDeletePreflight(
         uncommitted: files.length,
         samples: files.slice(0, 2).map((f) => f.path),
         unpushed: status?.ahead,
-        merged: mergedRes.status === "fulfilled" ? mergedRes.value : null,
+        branchMerge: status?.branchMerge,
+        checkedOutAt: entry?.branch ? entries?.find((w) => w !== entry && w.branch === entry.branch)?.path : undefined,
         locked: entry?.locked ? (entry.lockReason ?? "") : null,
       });
     })();
     return () => {
       cancelled = true;
     };
-  }, [workspacePath, repoPath, branch, baseRef, expectedHead]);
+  }, [workspacePath, repoPath, expectedHead]);
 
   return preflight;
 }
@@ -85,7 +82,6 @@ function buildWarnings(
   t: TFunction,
   preflight: Preflight | null,
   branch: string | null,
-  baseRef: string,
 ): string[] {
   const warnings: string[] = [];
   if (preflight) {
@@ -114,10 +110,13 @@ function buildWarnings(
       } else if (preflight.unpushed > 0) {
         warnings.push(t("worktree.deleteUnpushed", { count: preflight.unpushed }));
       }
-      if (preflight.merged == null) {
+      if (preflight.checkedOutAt) {
+        warnings.push(t("worktree.deleteCheckedOutElsewhere", { branch, path: preflight.checkedOutAt }));
+      }
+      if (!preflight.branchMerge && preflight.locked === null) {
         warnings.push(t("worktree.deleteMergeUnknown"));
-      } else if (!preflight.merged) {
-        warnings.push(t("worktree.deleteUnmerged", { branch, base: baseRef }));
+      } else if (preflight.branchMerge?.merged === false) {
+        warnings.push(t("worktree.deleteUnmerged", { branch, base: preflight.branchMerge.base }));
       }
     }
   }
@@ -175,16 +174,18 @@ function DeleteStatusPanel({
   );
 }
 
-/** Optional 「同时删除分支」 checkbox; the hint line is part of its click target. */
+interface BranchOption extends WorktreeBranchMerge {
+  branch: string;
+}
+
+/** The hint line is part of the checkbox's click target. */
 function DeleteBranchOption({
-  branch,
-  baseRef,
+  option: { branch, base, merged },
   deleteBranch,
   onDeleteBranchChange,
   disabled,
 }: {
-  branch: string;
-  baseRef: string;
+  option: BranchOption;
   deleteBranch: boolean;
   onDeleteBranchChange: (value: boolean) => void;
   disabled: boolean;
@@ -193,12 +194,13 @@ function DeleteBranchOption({
   return (
     <Checkbox
       size="sm"
+      className="break-words"
       isSelected={deleteBranch}
       onChange={onDeleteBranchChange}
       isDisabled={disabled}
-      hint={t("worktree.deleteBranchHint", { base: baseRef })}
+      hint={merged ? t("worktree.deleteBranchHint", { base }) : t("worktree.forceDeleteBranchHint")}
     >
-      {t("worktree.deleteBranchOption", { branch })}
+      {t(merged ? "worktree.deleteBranchOption" : "worktree.forceDeleteBranchOption", { branch })}
     </Checkbox>
   );
 }
@@ -207,27 +209,22 @@ function DeleteBranchOption({
 function submitLabel(
   t: TFunction,
   hasRepo: boolean,
-  deleteBranch: boolean,
-  branch: string | null,
+  selected: BranchOption | null,
 ): string {
   if (!hasRepo) return t("worktree.deleteUnregisterSubmit");
-  if (deleteBranch && branch) return t("worktree.deleteSubmitWithBranch");
-  return t("worktree.deleteSubmit");
+  if (!selected) return t("worktree.deleteSubmit");
+  return t(selected.merged ? "worktree.deleteSubmitWithBranch" : "worktree.deleteSubmitWithForcedBranch");
 }
 
 /** Footer: error line, cancel, and the danger confirm button. */
 function DeleteDialogFooter({
-  repoPath,
-  branch,
-  deleteBranch,
+  label,
   canSubmit,
   submitError,
   onCancel,
   onSubmit,
 }: {
-  repoPath: string | undefined;
-  branch: string | null;
-  deleteBranch: boolean;
+  label: string;
   canSubmit: boolean;
   submitError: string | null;
   onCancel: () => void;
@@ -241,7 +238,7 @@ function DeleteDialogFooter({
           {submitError}
         </div>
       )}
-      <div className="mt-1 flex justify-end gap-2 border-t border-separator-border pt-3">
+      <div className="mt-1 flex flex-wrap justify-end gap-2 border-t border-separator-border pt-3">
         <Button variant="secondary" size="small" onClick={onCancel}>
           {t("common.cancel")}
         </Button>
@@ -251,7 +248,7 @@ function DeleteDialogFooter({
           disabled={!canSubmit}
           onClick={onSubmit}
         >
-          {submitLabel(t, repoPath != null, deleteBranch, branch)}
+          {label}
         </Button>
       </div>
     </>
@@ -286,7 +283,7 @@ export function DeleteWorktreeDialog(props: DeleteWorktreeDialogProps) {
   const meta = worktreeMetaOf(props.workspace);
   return <RemovalDialog
     key={JSON.stringify([id, path, repoPath, meta])}
-    target={{ id, path, name, branch: meta?.branch ?? null, baseRef: meta?.baseRef }}
+    target={{ id, path, name, branch: meta?.branch ?? null }}
     repoPath={repoPath}
     onClose={props.onClose}
   />;
@@ -298,7 +295,6 @@ interface RemovalDialogProps {
     path: string;
     name: string;
     branch: string | null;
-    baseRef?: string;
     head?: string;
   };
   repoPath?: string;
@@ -328,21 +324,25 @@ async function unregisterOnly(workspaceId: string) {
 
 function useRemoval({ target, repoPath, onRemoved, onClose }: RemovalDialogProps) {
   const { t } = useTranslation();
-  const { branch: expectedBranch, baseRef = "main" } = target;
+  const { branch: expectedBranch } = target;
 
-  const preflight = useDeletePreflight(target.path, repoPath, expectedBranch, baseRef, target.head);
+  const preflight = useDeletePreflight(target.path, repoPath, target.head);
   // A changed or unreadable checkout still supports directory removal. Never
   // use a stale branch name to remove a ref, even if the user had selected it.
   const force = !!preflight && (
     preflight.branch !== expectedBranch || !preflight.headSaved || preflight.locked !== null
   );
-  const branch = force || preflight?.merged == null || preflight.newlyRegistered ? null : expectedBranch;
+  const branchOption = expectedBranch && preflight?.branchMerge &&
+    !force && !preflight.checkedOutAt && !preflight.newlyRegistered
+    ? { ...preflight.branchMerge, branch: expectedBranch }
+    : null;
   const [deleteBranch, setDeleteBranch] = useState(false);
+  const selected = deleteBranch ? branchOption : null;
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const canSubmit = !submitting && (repoPath ? !!preflight?.revision && !preflight.newlyRegistered : target.id !== null);
-  const warnings = buildWarnings(t, preflight, expectedBranch, baseRef);
+  const warnings = buildWarnings(t, preflight, expectedBranch);
 
   const submit = (onlyRegistration = false) => {
     if (submitting || (!onlyRegistration && !canSubmit)) return;
@@ -361,8 +361,9 @@ function useRemoval({ target, repoPath, onRemoved, onClose }: RemovalDialogProps
       workspaceId: target.id,
       worktreePath: target.path,
       repoPath,
-      branch,
-      deleteBranch: !!branch && deleteBranch,
+      branch: branchOption?.branch ?? null,
+      deleteBranch: !!selected,
+      ...(selected?.merged === false && { forceDeleteBranch: true }),
       force,
       reviewedRevision: preflight?.revision,
       onResult: (result) => { if (result.ok) onRemoved?.(); },
@@ -371,8 +372,8 @@ function useRemoval({ target, repoPath, onRemoved, onClose }: RemovalDialogProps
   };
 
   return {
-    preflight, branch, baseRef, force, warnings,
-    deleteBranch, setDeleteBranch, submitting, canSubmit, submit, submitError,
+    preflight, branchOption, force, warnings, selected,
+    setDeleteBranch, submitting, canSubmit, submit, submitError,
   };
 }
 
@@ -381,19 +382,20 @@ function RemovalDialog(props: RemovalDialogProps) {
   const { target, repoPath, onClose } = props;
   const busy = useWorktreeBusy(target.path);
   const {
-    preflight, branch, baseRef, force, warnings,
-    deleteBranch, setDeleteBranch, submitting, canSubmit, submit, submitError,
+    preflight, branchOption, force, warnings, selected,
+    setDeleteBranch, submitting, canSubmit, submit, submitError,
   } = useRemoval(props);
+  const title = t("worktree.deleteTitle", { branch: branchOption?.branch ?? target.name });
   return (
     <ModalShell
-      label={t("worktree.deleteTitle", { branch: branch ?? target.name })}
+      label={title}
       onClose={onClose}
-      className="w-[26rem]"
+      className="max-h-[90vh] w-[26rem] overflow-y-auto"
     >
       <div className="flex flex-col gap-3">
         <div>
           <h3 className="break-all text-title-3-semibold text-text-primary">
-            {t("worktree.deleteTitle", { branch: branch ?? target.name })}
+            {title}
           </h3>
           <div className="mt-0.5 break-all text-caption-1-regular text-text-tertiary" title={target.path}>
             {target.path}
@@ -423,13 +425,12 @@ function RemovalDialog(props: RemovalDialogProps) {
           </>
         )}
 
-        {repoPath && branch && (
+        {repoPath && branchOption && (
           <DeleteBranchOption
-            branch={branch}
-            baseRef={baseRef}
-            deleteBranch={deleteBranch}
+            option={branchOption}
+            deleteBranch={!!selected}
             onDeleteBranchChange={setDeleteBranch}
-            disabled={preflight == null}
+            disabled={submitting}
           />
         )}
 
@@ -441,9 +442,7 @@ function RemovalDialog(props: RemovalDialogProps) {
         )}
 
         <DeleteDialogFooter
-          repoPath={repoPath}
-          branch={branch}
-          deleteBranch={deleteBranch}
+          label={submitLabel(t, repoPath != null, selected)}
           canSubmit={canSubmit}
           submitError={submitError}
           onCancel={onClose}

@@ -47,6 +47,15 @@ const WT: Workspace = {
   meta: { worktree: { branch: "pr-1842-fix", baseRef: "main" } },
 } as Workspace;
 
+const REVIEW = {
+  branch: "pr-1842-fix",
+  head: "aaa", headSaved: true, revision: "version", ahead: 1,
+  staged: [{ path: "src/session.rs", status: "M" }],
+  unstaged: [{ path: "README.md", status: "M" }],
+  untracked: [],
+  branchMerge: { base: "origin/review", merged: false },
+};
+
 let container: HTMLDivElement;
 let root: Root;
 let closed: boolean;
@@ -85,14 +94,7 @@ describe("DeleteWorktreeDialog", () => {
     });
     useTerminalStore.setState({ tabsByWorkspace: {} });
     useWorktreeStore.setState({ gitByParent: {} });
-    gitStatusMock.mockResolvedValue({
-      branch: "pr-1842-fix",
-      head: "aaa", headSaved: true, revision: "version", ahead: 1,
-      staged: [{ path: "src/session.rs", status: "M" }],
-      unstaged: [{ path: "README.md", status: "M" }],
-      untracked: [],
-    });
-    gitBranchMergedMock.mockResolvedValue(false);
+    gitStatusMock.mockResolvedValue(REVIEW);
     gitWorktreeListMock.mockResolvedValue([
       { path: WT.path, branch: "pr-1842-fix", head: "aaa", isMain: false, locked: false, prunable: false },
     ]);
@@ -199,14 +201,67 @@ describe("DeleteWorktreeDialog", () => {
     const text = bodyText();
     expect(text).toContain("2 个文件有未提交变更");
     expect(text).toContain("1 个提交未推送");
-    expect(text).toContain("未合入 main");
+    expect(text).toContain("未合入 origin/review");
+    expect(text).not.toContain("未合入 main");
     expect(gitStatusMock).toHaveBeenCalledWith(PARENT.path, WT.path);
-    expect(gitBranchMergedMock).toHaveBeenCalledWith(PARENT.path, "pr-1842-fix", "main");
+    expect(gitBranchMergedMock).not.toHaveBeenCalled();
+  });
+
+  it("未合入时默认保留，明确勾选强删后才授权强制删除本地分支", async () => {
+    render();
+    await act(async () => {});
+    expect(bodyText()).toContain("强制删除本地分支 pr-1842-fix");
+    expect(bodyText()).toContain("未合并的提交可能丢失");
+    expect(bodyText()).toContain("不会删除远程分支");
+    const input = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(input.checked).toBe(false);
+    expect(button("删除 Worktree")!.textContent).toBe("删除 Worktree");
+    await act(async () => input.click());
+    expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
+    await act(async () => button("删除 Worktree 并强制删除分支")!.click());
+    await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
+      PARENT.path, WT.path, "pr-1842-fix", true,
+      { reviewedRevision: "version", expectUnregistered: false, force: false, forceDeleteBranch: true },
+    ));
+  });
+
+  it("切换目标不继承强删授权，取消勾选只删除目录", async () => {
+    render();
+    await act(async () => {});
+    const checkbox = () => document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => checkbox().click());
+    expect(checkbox().checked).toBe(true);
+    render({ ...WT, id: "another-registration" });
+    await act(async () => {});
+    expect(checkbox().checked).toBe(false);
+    await act(async () => checkbox().click());
+    await act(async () => checkbox().click());
+    expect(button("删除 Worktree")!.textContent).toBe("删除 Worktree");
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
+      PARENT.path, WT.path, "pr-1842-fix", false, { reviewedRevision: "version", expectUnregistered: false, force: false },
+    ));
+  });
+
+  it.each([true, false])("分支同时被其他 Worktree 占用时显示路径且只删除目录 (merged=%s)", async (merged) => {
+    gitStatusMock.mockResolvedValue({ ...REVIEW, branchMerge: { base: "main", merged } });
+    gitWorktreeListMock.mockResolvedValue([
+      { path: "/actual/path", registeredPaths: [WT.path], branch: REVIEW.branch, head: REVIEW.head, isMain: false },
+      { path: "/different/path", branch: REVIEW.branch, head: REVIEW.head, isMain: true },
+    ]);
+    render();
+    await act(async () => {});
+    expect(bodyText()).toContain("/different/path");
+    expect(bodyText()).not.toContain("/actual/path");
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
+      PARENT.path, WT.path, null, false, { reviewedRevision: "version", expectUnregistered: false, force: false },
+    ));
   });
 
   it("全干净时只显示安全提示", async () => {
-    gitStatusMock.mockResolvedValue({ branch: "pr-1842-fix", head: "aaa", headSaved: true, revision: "version", ahead: 0, staged: [], unstaged: [], untracked: [] });
-    gitBranchMergedMock.mockResolvedValue(true);
+    gitStatusMock.mockResolvedValue({ ...REVIEW, branchMerge: { base: "main", merged: true }, ahead: 0, staged: [], unstaged: [] });
     render();
     await act(async () => {});
     const text = bodyText();
@@ -237,8 +292,7 @@ describe("DeleteWorktreeDialog", () => {
   });
 
   it("无上游不显示已推送，分支切换后仍可选择仅移除登记", async () => {
-    gitStatusMock.mockResolvedValue({ branch: "pr-1842-fix", head: "aaa", headSaved: true, revision: "v", staged: [], unstaged: [], untracked: [] });
-    gitBranchMergedMock.mockResolvedValue(true);
+    gitStatusMock.mockResolvedValue({ ...REVIEW, branchMerge: { base: "develop", merged: true }, ahead: undefined, staged: [], unstaged: [] });
     render();
     await act(async () => {});
     expect(bodyText()).toContain("无法确认推送状态");
@@ -252,7 +306,7 @@ describe("DeleteWorktreeDialog", () => {
   });
 
   it("合并状态查询失败时会保留分支", async () => {
-    gitBranchMergedMock.mockRejectedValue(new Error("missing base"));
+    gitStatusMock.mockResolvedValue({ ...REVIEW, branchMerge: undefined });
     render();
     await act(async () => {});
     expect(bodyText()).toContain("无法确认合并状态");
@@ -277,6 +331,7 @@ describe("DeleteWorktreeDialog", () => {
   });
 
   it("勾选删除分支后按钮文案升级，提交走后台删除并立即关闭", async () => {
+    gitStatusMock.mockResolvedValue({ ...REVIEW, branchMerge: { base: "main", merged: true } });
     render();
     await act(async () => {});
     expect(button("删除 Worktree 和分支")).toBeNull();
@@ -305,10 +360,11 @@ describe("DeleteWorktreeDialog", () => {
   });
 
   it("点击「删除分支」下方的说明文字也能切换勾选，说明作为描述而非名称", async () => {
+    gitStatusMock.mockResolvedValue({ ...REVIEW, branchMerge: { base: "develop", merged: true } });
     render();
     await act(async () => {});
     const hint = [...document.body.querySelectorAll("span")].find(
-      (el) => el.textContent === "请先确认分支已合入 main。如果 Git 拒绝删除，将保留分支。",
+      (el) => el.textContent === "此分支已合入 develop。不会删除远程分支。",
     );
     expect(hint).toBeDefined();
     const input = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;

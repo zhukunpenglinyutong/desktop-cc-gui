@@ -209,9 +209,14 @@ export function worktreeMessages(text: Localize) {
       "푸시하지 않은 커밋이 {{count}}개 있습니다",
     ),
     deleteUnmerged: text(
-      "分支 {{branch}} 未合入 {{base}}（squash 合入可能被误报）",
-      "Branch {{branch}} is not merged into {{base}} (squash merges may be misreported)",
-      "브랜치 {{branch}}가 {{base}}에 병합되지 않았습니다 (스쿼시 병합은 잘못 표시될 수 있습니다)",
+      "Git 判断分支 {{branch}} 未合入 {{base}}，普通删除会保留分支。变基或压缩合并后也可能出现此提示。",
+      "Git reports that {{branch}} is not merged into {{base}} and will refuse a normal deletion. This can also happen after a rebase or squash merge.",
+      "Git에서 {{branch}} 브랜치가 {{base}}에 병합되지 않은 것으로 판단해 일반 삭제를 거부합니다. 리베이스나 스쿼시 병합 후에도 이 메시지가 표시될 수 있습니다.",
+    ),
+    deleteCheckedOutElsewhere: text(
+      "分支 {{branch}} 也在 {{path}} 中使用，只能删除当前 Worktree。",
+      "Branch {{branch}} is also in use at {{path}}. Only this worktree can be deleted.",
+      "{{path}}에서도 {{branch}} 브랜치를 사용 중이므로 현재 워크트리만 삭제할 수 있습니다.",
     ),
     deleteDetachedSaved: text(
       "当前处于分离 HEAD 状态，其他分支或标签仍指向此提交或其后续提交。",
@@ -281,9 +286,19 @@ export function worktreeMessages(text: Localize) {
     ),
     deleteBranchOption: text("同时删除本地分支 {{branch}}", "Also delete local branch {{branch}}", "로컬 브랜치 {{branch}}도 삭제"),
     deleteBranchHint: text(
-      "请先确认分支已合入 {{base}}。如果 Git 拒绝删除，将保留分支。",
-      "Check that the branch is merged into {{base}}. If Git refuses deletion, the branch will be kept.",
-      "브랜치가 {{base}}에 병합되었는지 확인하세요. Git에서 삭제를 거부하면 브랜치를 유지합니다.",
+      "此分支已合入 {{base}}。不会删除远程分支。",
+      "This branch is merged into {{base}}. Remote branches will be kept.",
+      "이 브랜치는 {{base}}에 병합되었습니다. 원격 브랜치는 삭제하지 않습니다.",
+    ),
+    forceDeleteBranchOption: text(
+      "强制删除本地分支 {{branch}}",
+      "Force-delete local branch {{branch}}",
+      "로컬 브랜치 {{branch}} 강제 삭제",
+    ),
+    forceDeleteBranchHint: text(
+      "强制删除后，未合并的提交可能丢失。不会删除远程分支。",
+      "You may lose unmerged commits. Remote branches will be kept.",
+      "강제 삭제하면 병합되지 않은 커밋을 잃을 수 있습니다. 원격 브랜치는 삭제하지 않습니다.",
     ),
     deleteSessionsKept: text(
       "会话历史保存在引擎侧，删目录不丢；日后重新注册该目录时会重新出现。",
@@ -298,20 +313,50 @@ export function worktreeMessages(text: Localize) {
     deleteUnregisterSubmit: text("移除登记", "Remove registration", "등록 제거"),
     deleteSubmit: text("删除 Worktree", "Delete Worktree", "워크트리 삭제"),
     deleteSubmitWithBranch: text("删除 Worktree 和分支", "Delete Worktree and branch", "워크트리와 브랜치 삭제"),
+    deleteSubmitWithForcedBranch: text(
+      "删除 Worktree 并强制删除分支",
+      "Delete worktree and force-delete branch",
+      "워크트리 삭제 및 브랜치 강제 삭제",
+    ),
     deleteOrphanNote: text(
       "已在 git 中注销；目录已尝试一并删除。",
       "Unregistered from git; the directory was removed as well.",
       "Git 등록을 해제했으며 디렉터리도 제거했습니다.",
     ),
+    branchConfigError: text(
+      "Worktree 和本地分支 {{branch}} 已删除，但未能清理分支配置。\n{{message}}",
+      "Worktree and local branch {{branch}} removed. Could not clean up the branch configuration.\n{{message}}",
+      "워크트리와 로컬 브랜치 {{branch}}를 삭제했지만 브랜치 설정을 정리하지 못했습니다.\n{{message}}",
+    ),
     branchKeptCheckedOut: text(
-      "分支 {{branch}} 被其他 worktree 占用，已保留。",
-      "Branch {{branch}} is checked out elsewhere and was kept.",
-      "브랜치 {{branch}}가 다른 곳에서 체크아웃되어 있어 유지했습니다.",
+      "Worktree 已删除。其他工作树正在使用分支 {{branch}}，已保留该分支。",
+      "Worktree removed. Branch {{branch}} was kept because another worktree is using it.",
+      "워크트리를 삭제했습니다. 다른 워크트리에서 사용 중인 {{branch}} 브랜치는 유지했습니다.",
+    ),
+    branchKeptInUse: text(
+      "Worktree 已删除。分支 {{branch}} 仍在 {{path}} 中使用，已保留该分支。",
+      "Worktree removed. Branch {{branch}} was kept because it is still in use at {{path}}.",
+      "워크트리를 삭제했습니다. {{path}}에서 사용 중인 {{branch}} 브랜치는 유지했습니다.",
+    ),
+    branchKeptUnmerged: text(
+      "Worktree 已删除。分支 {{branch}} 未合入 {{base}}，Git 已保留该分支。",
+      "Worktree removed. Git kept branch {{branch}} because it is not merged into {{base}}.",
+      "워크트리를 삭제했습니다. {{branch}} 브랜치가 {{base}}에 병합되지 않아 Git에서 해당 브랜치를 유지했습니다.",
+    ),
+    branchKeptChanged: text(
+      "Worktree 已删除。分支 {{branch}} 的状态已变化或无法核实，已停止删除分支。",
+      "Worktree removed. Deletion of branch {{branch}} stopped because its state changed or could not be verified.",
+      "워크트리를 삭제했습니다. {{branch}} 브랜치 상태가 변경되었거나 확인할 수 없어 브랜치 삭제를 중단했습니다.",
+    ),
+    branchKeptGitError: text(
+      "Worktree 已删除。删除本地分支 {{branch}} 时 Git 报错。\n{{message}}",
+      "Worktree removed. Git reported an error while deleting local branch {{branch}}.\n{{message}}",
+      "워크트리를 삭제했습니다. 로컬 브랜치 {{branch}} 삭제 중 Git 오류가 발생했습니다.\n{{message}}",
     ),
     branchKeptUnknown: text(
-      "分支 {{branch}} 删除失败，已保留。",
-      "Branch {{branch}} could not be deleted and was kept.",
-      "브랜치 {{branch}}를 삭제할 수 없어 유지했습니다.",
+      "Worktree 已删除。本地分支 {{branch}} 未能删除，请检查分支状态。",
+      "Worktree removed. Could not delete local branch {{branch}}. Check its status.",
+      "워크트리를 삭제했습니다. 로컬 브랜치 {{branch}}를 삭제할 수 없습니다. 브랜치 상태를 확인하세요.",
     ),
     // 级联提示
     // Cascade prompt

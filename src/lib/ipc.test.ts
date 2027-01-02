@@ -138,6 +138,16 @@ it("sends the reviewed revision with explicit force and registration flags", asy
   });
 });
 
+it("sends explicit unmerged branch consent separately from directory force", async () => {
+  await ipc.gitWorktreeRemove("/repo", "/review", "pr-2140", true, {
+    reviewedRevision: "reviewed", force: false, expectUnregistered: false, forceDeleteBranch: true,
+  });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("git_worktree_remove", {
+    repoPath: "/repo", worktreePath: "/review", branch: "pr-2140", deleteBranch: true,
+    reviewedRevision: "reviewed", force: false, expectUnregistered: false, forceDeleteBranch: true,
+  });
+});
+
 describe("git tree batch", () => {
   it("sends all directory levels through one command and preserves the response", async () => {
     const levels = [{ path: "C:/workspace", files: ["src"], directories: ["src"] }];

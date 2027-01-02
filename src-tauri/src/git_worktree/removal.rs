@@ -9,12 +9,45 @@ use std::path::Path;
 const CHANGED: &str = "WORKTREE_CHANGED";
 
 #[derive(Serialize)]
+pub(super) struct BranchMerge {
+    pub(super) base: String,
+    pub(super) merged: bool,
+    #[serde(skip)]
+    base_oid: Oid,
+}
+
+/// Match the reference used by git branch -d, including the HEAD fallback
+/// for a missing upstream. HEAD belongs to the invoking parent checkout.
+fn branch_merge(parent: &str, name: &str, tip: Oid) -> Option<BranchMerge> {
+    let repo = crate::git::open_repo(parent).ok()?;
+    let branch = repo.find_branch(name, git2::BranchType::Local).ok()?;
+    if branch.get().target() != Some(tip) {
+        return None;
+    }
+    let reference = match branch.upstream() {
+        Ok(upstream) => upstream.into_reference(),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => repo.head().ok()?,
+        Err(_) => return None,
+    };
+    let base_oid = reference.peel_to_commit().ok()?.id();
+    let base = reference.shorthand()?.to_owned();
+    let merged = tip == base_oid || repo.graph_descendant_of(base_oid, tip).ok()?;
+    Some(BranchMerge {
+        base,
+        merged,
+        base_oid,
+    })
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovalStatus {
     #[serde(flatten)]
     pub(super) status: GitStatus,
     pub(super) head: String,
     pub(super) head_saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) branch_merge: Option<BranchMerge>,
     pub(super) revision: String,
 }
 
@@ -127,6 +160,11 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
     let branch = (!detached).then_some(status.branch.as_str());
     validate_linked_checkout(parent, path, branch)?;
     let head_saved = !detached || reachable(&repo, head)?;
+    // A locked checkout can only be removed via directory-only consent.
+    let locked = repo.path().join("locked");
+    let branch_merge = branch
+        .filter(|_| matches!(locked.try_exists(), Ok(false)))
+        .and_then(|name| branch_merge(parent, name, head));
 
     // The UI confirms a particular checkout and set of changes. Include
     // changed-file metadata so edits to an already dirty path invalidate it.
@@ -135,7 +173,12 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
     hash.update(head.as_bytes());
     hash.update([head_saved as u8]);
     hash_metadata(&mut hash, &gitfile)?;
-    hash_path(&mut hash, &repo.path().join("locked"))?;
+    hash_path(&mut hash, &locked)?;
+    // A force-delete decision is tied to both sides of the reviewed comparison.
+    serde_json::to_writer(&mut hash, &branch_merge).map_err(|_| CHANGED)?;
+    if let Some(merge) = &branch_merge {
+        hash.update(merge.base_oid.as_bytes());
+    }
     // Different staged blobs can have identical line counts and worktree metadata.
     if !status.staged.is_empty() {
         for entry in repo.index().map_err(|_| CHANGED)?.iter() {
@@ -160,6 +203,7 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
         status,
         head: head.to_string(),
         head_saved,
+        branch_merge,
         revision: format!("{:x}", hash.finalize()),
     })
 }

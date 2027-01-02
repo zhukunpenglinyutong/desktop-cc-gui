@@ -144,6 +144,23 @@ describe("plugin worktree bridge", () => {
     ).rejects.toThrow(/^remove_failed: worktree is dirty/);
   });
 
+  it("插件不能借用弹窗的强删参数，仍只收到兼容的保留原因", async () => {
+    removeMock.mockResolvedValueOnce({
+      orphanDirectory: false, branchDeleted: false, branchKeptReason: "unknown",
+      branchKeptDetail: { kind: "unmerged", base: "release" },
+    });
+    const request = {
+      repoPath: "/repo/app", worktreePath: "/repo/app-worktrees/pr-7-x", branch: "pr-7-x",
+      deleteBranch: true, forceDeleteBranch: true, reviewedRevision: "not-a-review",
+    };
+    await expect(removePluginWorktree("git-tasks", request))
+      .resolves.toEqual({ orphanDirectory: false, branchKeptReason: "unknown" });
+    expect(removeMock).toHaveBeenLastCalledWith(
+      request.repoPath, request.worktreePath, request.branch, true, { expectUnregistered: false, force: false },
+    );
+    expect(setChatStateMock).not.toHaveBeenCalled();
+  });
+
   it("未登记的目录删除中不能重复发起，成功后不注销工作区", async () => {
     const target = { repoPath: "/repo/app", worktreePath: "/repo/external" };
     const pending = Promise.withResolvers<{ orphanDirectory: boolean; branchDeleted: boolean }>();

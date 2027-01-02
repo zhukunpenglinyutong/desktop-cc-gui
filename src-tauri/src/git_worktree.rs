@@ -8,6 +8,7 @@
 //! branch or lock state uniformly. Other reads (branch existence, merged
 //! check) use git2 like the rest of git.rs.
 
+mod branch_removal;
 mod cli;
 mod create;
 mod discovery;
@@ -102,6 +103,20 @@ pub struct WorktreeRemoveResult {
     /// Why the branch survived: "not_requested" is not reported (None).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_kept_reason: Option<&'static str>,
+    /// More specific host feedback without changing the plugin reason codes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_kept_detail: Option<BranchKeptDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_config_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BranchKeptDetail {
+    CheckedOutElsewhere { path: String },
+    Unmerged { base: String },
+    Changed,
+    GitError { message: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,6 +326,7 @@ pub async fn git_worktree_remove(
     reviewed_revision: Option<String>,
     expect_unregistered: Option<bool>,
     force: Option<bool>,
+    force_delete_branch: Option<bool>,
 ) -> Result<WorktreeRemoveResult, String> {
     remove_worktree(
         expect_unregistered
@@ -322,6 +338,7 @@ pub async fn git_worktree_remove(
         delete_branch,
         reviewed_revision,
         force.unwrap_or(false),
+        force_delete_branch.unwrap_or(false),
     )
     .await
 }
@@ -334,6 +351,7 @@ async fn remove_worktree(
     delete_branch: bool,
     reviewed_revision: Option<String>,
     force: bool,
+    force_delete_branch: bool,
 ) -> Result<WorktreeRemoveResult, String> {
     let repo = PathBuf::from(&repo_path);
     // Git and the filesystem would resolve relative paths against different roots.
@@ -350,7 +368,11 @@ async fn remove_worktree(
             .await
             .map_err(|e| e.to_string())??;
     }
-    if force && (delete_branch || branch.is_some() || reviewed_revision.is_none()) {
+    // Directory-only force and deletion of unmerged commits are independent
+    // choices. Neither can be inferred from a legacy or plugin request.
+    if (force && (delete_branch || branch.is_some() || reviewed_revision.is_none()))
+        || (force_delete_branch && (!delete_branch || reviewed_revision.is_none()))
+    {
         return Err("WORKTREE_CHANGED".into());
     }
     let review =
@@ -374,6 +396,7 @@ async fn remove_worktree(
         if !check.head_saved
             || branch.as_ref().is_some_and(|b| b != &check.status.branch)
             || (delete_branch && (branch.is_none() || check.status.branch == "HEAD"))
+            || (force_delete_branch && check.branch_merge.as_ref().is_none_or(|m| m.merged))
             || (check.dirty() && reviewed_revision.is_none())
         {
             return Err("WORKTREE_CHANGED".into());
@@ -383,7 +406,7 @@ async fn remove_worktree(
         }
         branch
             .filter(|b| delete_branch && !b.trim().is_empty())
-            .map(|name| (name, check.head))
+            .map(|name| (name, check.head, check.branch_merge))
     };
     args.push(&worktree_path);
     let (out, _) = run_git(&repo, &args, None).await?;
@@ -391,43 +414,38 @@ async fn remove_worktree(
         return Err(summarize_stderr(&out.stderr));
     }
 
-    let reason = match &requested {
-        Some((name, head)) => delete_reviewed_branch(&repo_path, name, head).await?,
-        None => None,
+    // The directory is gone. Even a Git launch failure from here on must
+    // let the caller unregister it and report the separate branch outcome.
+    let mut branch_config_error = None;
+    let detail = if let Some((name, head, merge)) = &requested {
+        let deletion = branch_removal::delete_reviewed_branch(
+            &repo_path,
+            name,
+            head,
+            merge.as_ref(),
+            force_delete_branch,
+        )
+        .await;
+        if deletion.is_ok() && force_delete_branch {
+            branch_config_error = branch_removal::cleanup_branch_config(&repo_path, name)
+                .await
+                .err();
+        }
+        deletion.err()
+    } else {
+        None
     };
 
     Ok(WorktreeRemoveResult {
         orphan_directory: false,
-        branch_deleted: requested.is_some() && reason.is_none(),
-        branch_kept_reason: reason,
+        branch_deleted: requested.is_some() && detail.is_none(),
+        branch_kept_reason: detail.as_ref().map(|detail| match detail {
+            BranchKeptDetail::CheckedOutElsewhere { .. } => "checked_out_elsewhere",
+            _ => "unknown",
+        }),
+        branch_kept_detail: detail,
+        branch_config_error,
     })
-}
-
-/// Only delete the reviewed tip. A branch that moved while Git was removing
-/// the checkout must survive.
-async fn delete_reviewed_branch(
-    repo_path: &str,
-    branch: &str,
-    reviewed_head: &str,
-) -> Result<Option<&'static str>, String> {
-    let repo = Path::new(repo_path);
-    let still_reviewed = crate::git::open_repo(repo_path)
-        .ok()
-        .and_then(|repo| repo.refname_to_id(&format!("refs/heads/{branch}")).ok())
-        .is_some_and(|oid| oid.to_string() == reviewed_head);
-    if !still_reviewed {
-        return Ok(Some("unknown"));
-    }
-    // Consent to removing the checkout never escalates to force-deleting
-    // its branch. Leave the reference intact when Git refuses -d.
-    let (out, _) = run_git(repo, &["branch", "-d", "--", branch], None).await?;
-    if out.status.success() {
-        Ok(None)
-    } else if out.stderr.contains("checked out") || out.stderr.contains("used by worktree") {
-        Ok(Some("checked_out_elsewhere"))
-    } else {
-        Ok(Some("unknown"))
-    }
 }
 
 /// Whether `branch`'s tip is an ancestor of `base` (i.e. fully merged).

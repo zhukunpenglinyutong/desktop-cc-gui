@@ -153,7 +153,7 @@ git_worktree_list(repo_path) -> Vec<WorktreeInfo>
 git_worktree_create(app, creation_id, args) -> ()          // 进度经事件上报
 git_worktree_create_cancel(creation_id) -> ()
 git_worktree_removal_status(repo_path, worktree_path, allow_directory_review?) -> RemovalStatus | { revision }
-git_worktree_remove(repo_path, worktree_path, branch, delete_branch, reviewed_revision?, expect_unregistered?, force?) -> RemoveResult
+git_worktree_remove(repo_path, worktree_path, branch, delete_branch, reviewed_revision?, expect_unregistered?, force?, force_delete_branch?) -> RemoveResult
 git_branch_merged(repo_path, branch, base) -> bool
 git_resolve_pr(repo_path, input) -> PrPreview              // 见 §3.5
 ```
@@ -204,7 +204,9 @@ pub struct WorktreeCreateArgs {
 3. 分离提交未保留、分支或 HEAD 不符、状态不完整或锁定时，弹窗只允许删除目录。请求携带 `force: true` 和 `reviewedRevision`。后端在路径锁内重新预检，缺少版本、版本变化或要求连带删除分支都返回 `WORKTREE_CHANGED`。复核通过才执行 `git worktree remove --force --force`，第二个 `--force` 用于锁定目录。
    - 默认预检要求完整 Git 状态。弹窗传入 `allowDirectoryReview: true` 时，如果索引损坏等原因导致状态不完整，可在确认 Git 双向关联后使用目录版本。此时只返回 `revision`，不推断分支和改动数量。
    - 目录版本核对 HEAD、索引与锁文件元数据以及目录内各条目的路径和元数据。计入隐藏项，不跟随符号链接。超过 32,768 项或无法完成核对时停止。普通 Git 预检沿用 Git 对忽略项的过滤。路径锁只约束应用内的协作操作，无法阻止外部程序在复核后继续写入。
-4. 普通删除中用户勾选删除分支时，核对分支名和提交，再尝试 `git branch -d`。分支已变化、被占用或 Git 拒绝删除时保留并提示。
+4. 完整预检可返回 `branchMerge: { base, merged }`。按 `git branch -d` 的规则检查可解析的上游，没有可用上游时回退到父仓库 HEAD。比较基线的名称、提交和合并结果纳入版本校验。普通分支删除仍用 `git branch -d`，失败不升级为强删。
+5. 只有用户显式勾选未合入分支的强制删除时，宿主才同时传入 `deleteBranch: true`、`forceDeleteBranch: true` 和已确认的版本。此选项与仅删除目录的 `force` 互斥。删除目录后重新检查占用，包括变基、二分查找期间暂时分离的 HEAD。用 `git update-ref --no-deref -d refs/heads/<branch> <confirmed-oid>` 在 Git 引用锁内校验原提交，成功后才清理对应的本地分支配置。只处理本地引用。其他客户端仍可能在占用检查后切换工作树。
+6. 目录删除成功后，即使分支操作失败也返回目录成功的结果，侧栏可正常注销。宿主按 `branchKeptDetail` 展示具体原因，插件仍只接收原有的 `orphanDirectory` 和 `branchKeptReason`，插件删除请求不传入强删授权。
 
 `git_worktree_list` 返回 `{ path, branch, head, isMain, locked, lockReason?, prunable }`。侧栏按路径合并已登记工作区与 Git 清单，用主目录确认父仓库，Worktrees 分组不展示主目录，也不将其计入数量。未登记的关联目录提供「添加」。点击前不写库，点击后复用 `add_workspace`，无需执行 Git 创建或切换分支。
 
@@ -222,7 +224,7 @@ pub struct WorktreeCreateArgs {
 
 ### 3.6 `git_branch_merged`
 
-git2 实现：`repo.merge_base(branch_tip, base_tip)`；`base_tip` 是 `branch_tip` 的祖先（`repo.graph_descendant_of(branch_tip, base_tip)`）即已合入。squash merge 场景判不准（历史未真正合并）——v1 如实按「未合入」警示，文案写「未合入 main（含 squash 合入的误报可能）」，把决定权给用户。
+指定基线的独立查询仍可用。分支顶端与基线相同，或 `repo.graph_descendant_of(base_tip, branch_tip)` 为真时，视为已合入。变基或压缩合并可能保留代码改动但改变提交历史。
 
 ---
 
@@ -258,8 +260,15 @@ export type WorktreeCreateStage =
   | { stage: "canceled" };
 
 export interface WorktreeRemoveResult {
+  orphanDirectory: boolean;
   branchDeleted: boolean;
-  branchKeptReason?: "unmerged" | "checked_out_elsewhere" | "orphan_directory";
+  branchConfigError?: string;
+  branchKeptReason?: "checked_out_elsewhere" | "unknown";
+  branchKeptDetail?:
+    | { kind: "unmerged"; base: string }
+    | { kind: "checked_out_elsewhere"; path: string }
+    | { kind: "changed" }
+    | { kind: "git_error"; message: string };
 }
 ```
 
@@ -338,10 +347,10 @@ interface WorktreePrefs {
 
 ### 5.5 `DeleteWorktreeDialog.tsx`
 
-- 打开即并行调用 `gitWorktreeRemovalStatus`、`gitWorktreeList` 和有分支时的 `gitBranchMerged`。预检异常时提示风险，仍可直接删除目录。
+- 打开即并行调用 `gitWorktreeRemovalStatus` 和 `gitWorktreeList`。合并状态取自本次预检，其他工作树占用时显示路径。无法确认合并状态或有其他占用时保留分支。
 - 进行中任务检查：chat store 里 `workspacePath == 该路径` 的活跃流式会话 + terminal store 的运行中终端 → 额外警示行；
 - 全干净：不渲染警告行，只显示「没有未提交或未推送的改动」；
-- 「同时删除本地分支」Checkbox：默认不勾；勾选后主按钮文案变为「删除 Worktree 和分支」；有未合入提交时该行加警示色；
+- 已合入时可勾选「同时删除本地分支」。未合入时可勾选「强制删除本地分支」，危险按钮随选择变化，默认保留分支。
 - 会话保留说明行（历史记录仍可只读查看）；
 - 确认 = danger Button（规范 §6）；执行期间按钮禁用；结果含 `branchKeptReason` 时行内/toast 说明分支保留原因；
 - 成功后：worktree 从侧栏移除（`removeWorkspace(id, { skipConfirm: true })` 内部路径）、关联 openTabs 关闭、终端 dock 清理（`removeTerminalWorkspace` 已有先例）。

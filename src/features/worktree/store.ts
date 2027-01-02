@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { create, type StoreApi } from "zustand";
 import { safeRandomUUID } from "@/lib/id";
 import {
@@ -108,6 +109,8 @@ interface WorktreeStore {
     repoPath: string;
     branch: string | null;
     deleteBranch: boolean;
+    /** Separate opt-in for an unmerged branch in a reviewed checkout. */
+    forceDeleteBranch?: boolean;
     reviewedRevision?: string;
     /** Only set by the directory-only confirmation in DeleteWorktreeDialog. */
     force?: boolean;
@@ -172,8 +175,37 @@ const preferenceActions: WorktreeActions<"toggleGroupCollapsed" | "setPrefs"> = 
   },
 });
 
+/** The checkout was removed. Report any remaining branch work separately. */
+function removalNotice(t: TFunction, result: WorktreeRemoveResult, branch: string | null): string {
+  const notes = result.orphanDirectory ? [t("worktree.deleteOrphanNote")] : [];
+  if (branch && result.branchConfigError) {
+    notes.push(t("worktree.branchConfigError", { branch, message: result.branchConfigError }));
+  }
+  if (branch && result.branchKeptReason) {
+    const detail = result.branchKeptDetail;
+    switch (detail?.kind) {
+      case "checked_out_elsewhere":
+        notes.push(t("worktree.branchKeptInUse", { branch, path: detail.path }));
+        break;
+      case "unmerged":
+        notes.push(t("worktree.branchKeptUnmerged", { branch, base: detail.base }));
+        break;
+      case "changed":
+        notes.push(t("worktree.branchKeptChanged", { branch }));
+        break;
+      case "git_error":
+        notes.push(t("worktree.branchKeptGitError", { branch, message: detail.message }));
+        break;
+      default:
+        notes.push(t(result.branchKeptReason === "checked_out_elsewhere"
+          ? "worktree.branchKeptCheckedOut" : "worktree.branchKeptUnknown", { branch }));
+    }
+  }
+  return notes.join(" ");
+}
+
 const removeWorktree: WorktreeStore["remove"] = ({
-  workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, force = false, silent, onResult,
+  workspaceId, worktreePath, repoPath, branch, deleteBranch, forceDeleteBranch, reviewedRevision, force = false, silent, onResult,
 }) => {
   if (useWorktreeStore.getState().removingPaths.has(worktreePath)) {
     onResult?.({ ok: false, error: "WORKTREE_CHANGED" });
@@ -190,19 +222,17 @@ const removeWorktree: WorktreeStore["remove"] = ({
       if (!silent && workspaceId === null) useChatStore.setState({ actionError: null });
       const result = await ipc.gitWorktreeRemove(
         repoPath, worktreePath, branch, deleteBranch,
-        { reviewedRevision, expectUnregistered: workspaceId === null, force },
+        {
+          reviewedRevision, expectUnregistered: workspaceId === null, force,
+          ...(forceDeleteBranch && { forceDeleteBranch: true }),
+        },
       );
       useTerminalStore.getState().removeWorkspace(worktreePath);
       if (workspaceId !== null) await useChatStore.getState().removeWorkspace(workspaceId);
-      // 非致命尾巴（目录没能删/分支保留原因）告知但不打断。
-      const notes: string[] = [];
-      if (result.orphanDirectory) notes.push(i18n.default.t("worktree.deleteOrphanNote"));
-      if (result.branchKeptReason === "checked_out_elsewhere" && branch) {
-        notes.push(i18n.default.t("worktree.branchKeptCheckedOut", { branch }));
-      } else if (result.branchKeptReason === "unknown" && branch) {
-        notes.push(i18n.default.t("worktree.branchKeptUnknown", { branch }));
+      if (!silent) {
+        const notice = removalNotice(i18n.default.t.bind(i18n.default), result, branch);
+        if (notice) useChatStore.setState({ actionError: notice });
       }
-      if (notes.length > 0 && !silent) useChatStore.setState({ actionError: notes.join(" ") });
       onResult?.({ ok: true, value: result });
     } catch (error) {
       if (!silent) useChatStore.setState({

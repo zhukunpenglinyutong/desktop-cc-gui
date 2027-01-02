@@ -100,10 +100,23 @@ export interface WorktreeCreateProgress {
   error?: string;
 }
 
+export interface WorktreeBranchMerge {
+  /** The upstream or parent HEAD checked by git branch -d. */
+  base: string;
+  merged: boolean;
+}
+
 export interface WorktreeRemoveResult {
   orphanDirectory: boolean;
   branchDeleted: boolean;
+  branchConfigError?: string;
   branchKeptReason?: "checked_out_elsewhere" | "unknown";
+  /** Host-only detail. The plugin bridge continues to return branchKeptReason. */
+  branchKeptDetail?:
+    | { kind: "checked_out_elsewhere"; path: string }
+    | { kind: "unmerged"; base: string }
+    | { kind: "changed" }
+    | { kind: "git_error"; message: string };
 }
 
 export interface PrPreview {

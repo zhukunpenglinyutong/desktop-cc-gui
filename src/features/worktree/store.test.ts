@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorktreeCreateArgs, WorktreeCreateProgress } from "@/lib/ipc";
 
 const removeMock = vi.fn();
+const setChatState = vi.fn();
 const removeTerminalWorkspace = vi.fn();
 const unregisterWorkspace = vi.fn();
 vi.mock("@/features/terminal/store", () => ({
@@ -29,6 +30,7 @@ const setWorkspaceArchivedMock = vi.fn();
 let archivedWorkspaces: string[] = [];
 vi.mock("@/features/chat/store", () => ({
   useChatStore: {
+    setState: setChatState,
     getState: () => ({
       removeWorkspace: unregisterWorkspace,
       refreshWorkspaces: refreshWorkspacesMock,
@@ -77,6 +79,7 @@ describe("worktree store", () => {
     localStorage.clear();
     useWorktreeStore.setState({ pending: [], prefs: { location: null, openSessionAfter: true } });
     removeMock.mockReset();
+    setChatState.mockReset();
     unregisterWorkspace.mockReset();
     removeTerminalWorkspace.mockReset();
     createMock.mockReset().mockResolvedValue(undefined);
@@ -206,6 +209,43 @@ describe("worktree store", () => {
     await vi.waitFor(() => expect(onResult).toHaveBeenCalledWith({ ok: false, error: "WORKTREE_CHANGED" }));
     expect(unregisterWorkspace).not.toHaveBeenCalled();
     expect(removeTerminalWorkspace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ kind: "unmerged", base: "origin/release" }, "未合入 origin/release"],
+    [{ kind: "checked_out_elsewhere", path: "/other/review" }, "/other/review"],
+    [{ kind: "changed" }, "已变化"],
+    [{ kind: "git_error", message: "cannot lock ref" }, "cannot lock ref"],
+  ] as const)("reports the specific reason after successful checkout removal (%j)", async (detail, message) => {
+    const result = {
+      orphanDirectory: false, branchDeleted: false,
+      branchKeptReason: detail.kind === "checked_out_elsewhere" ? detail.kind : "unknown",
+      branchKeptDetail: detail,
+    };
+    removeMock.mockResolvedValueOnce(result);
+    const onResult = vi.fn();
+    useWorktreeStore.getState().remove({
+      workspaceId: "child", worktreePath: ARGS.worktreePath, repoPath: ARGS.repoPath,
+      branch: ARGS.branch, deleteBranch: true, onResult,
+    });
+    await vi.waitFor(() => expect(onResult).toHaveBeenCalledWith({ ok: true, value: result }));
+    expect(unregisterWorkspace).toHaveBeenCalledWith("child");
+    expect(removeTerminalWorkspace).toHaveBeenCalledWith(ARGS.worktreePath);
+    const notice = setChatState.mock.lastCall?.[0].actionError;
+    expect(notice).toContain("Worktree 已删除");
+    expect(notice).toContain(ARGS.branch);
+    expect(notice).toContain(message);
+  });
+
+  it("distinguishes a configuration cleanup error from a retained branch", async () => {
+    removeMock.mockResolvedValueOnce({ orphanDirectory: false, branchDeleted: true, branchConfigError: "config.lock" });
+    useWorktreeStore.getState().remove({
+      workspaceId: "child", worktreePath: ARGS.worktreePath, repoPath: ARGS.repoPath,
+      branch: ARGS.branch, deleteBranch: true, forceDeleteBranch: true, reviewedRevision: "confirmed",
+    });
+    await vi.waitFor(() => expect(setChatState).toHaveBeenCalledWith({
+      actionError: expect.stringContaining(`Worktree 和本地分支 ${ARGS.branch} 已删除，但未能清理分支配置。\nconfig.lock`),
+    }));
   });
 
   it("cancel forwards to the backend cancellation registry", async () => {
