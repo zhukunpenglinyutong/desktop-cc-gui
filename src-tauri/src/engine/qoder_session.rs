@@ -420,25 +420,30 @@ struct TurnView {
     tool_names: HashMap<String, String>,
 }
 
-/// Most ACP drivers prefer a nonempty RPC message, then stderr, then
-/// the raw transport error. Qoder keeps its own held-message handling.
+/// Most ACP drivers prefer a structured `CCGUI_*` error code, then a nonempty
+/// RPC message, then stderr, then the raw transport error. Qoder keeps its own
+/// held-message handling. Always redact secret-like tokens before exposing
+/// diagnostics to the UI.
 pub(super) fn acp_terminal_message(raw: String, stderr_buf: &Mutex<String>) -> String {
+    if raw.starts_with("CCGUI_") {
+        return super::reader::redact_secrets(&raw);
+    }
     let bare = raw
         .strip_prefix("rpc:")
         .and_then(|rest| rest.split_once(':'))
         .map(|(_, message)| message.trim())
         .filter(|message| !message.is_empty());
     if let Some(message) = bare {
-        return message.to_string();
+        return super::reader::redact_secrets(message);
     }
     let stderr_tail = stderr_buf
         .lock()
         .map(|tail| tail.trim().to_string())
         .unwrap_or_default();
     if !stderr_tail.is_empty() {
-        return stderr_tail;
+        return super::reader::redact_secrets(&stderr_tail);
     }
-    raw
+    super::reader::redact_secrets(&raw)
 }
 
 /// Called after any pending cards are settled, before registry cleanup.
@@ -452,7 +457,10 @@ pub(super) fn finish_acp_turn(
 ) {
     if let Err(error) = result {
         if !killed.load(Ordering::SeqCst) {
-            core.dispatch_event(state, EngineEvent::Error(error));
+            core.dispatch_event(
+                state,
+                EngineEvent::Error(super::reader::redact_secrets(&error)),
+            );
         }
     }
     if !state.saw_done && !state.saw_error {

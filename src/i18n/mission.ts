@@ -128,6 +128,16 @@ export function missionMessages(text: Localize) {
       "유효한 흐름 제안을 찾지 못해 초안을 변경하지 않았습니다.",
     ),
     conversationHintFailed: text("生成失败：{{detail}}", "Generation failed: {{detail}}", "생성 실패: {{detail}}"),
+    errorInteractiveApprovalRequired: text(
+      "后台任务无法进行交互式权限审批，已自动取消本次执行。",
+      "Background tasks cannot prompt for interactive approval; the run was cancelled.",
+      "백그라운드 작업에서는 대화형 승인을 받을 수 없어 실행이 취소되었습니다.",
+    ),
+    errorInteractiveApprovalRequiredDetail: text(
+      "后台任务无法进行交互式权限审批（{{detail}}），已自动取消本次执行。",
+      "Background tasks cannot prompt for interactive approval ({{detail}}); the run was cancelled.",
+      "백그라운드 작업에서는 대화형 승인({{detail}})을 받을 수 없어 실행이 취소되었습니다.",
+    ),
     conversationHintIssues: text(
       "流程没有通过校验，草稿未变：",
       "The flow did not pass validation; the draft is unchanged:",

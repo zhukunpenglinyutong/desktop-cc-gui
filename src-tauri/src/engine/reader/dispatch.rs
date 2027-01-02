@@ -141,7 +141,13 @@ impl TurnCore {
             EngineEvent::AttemptEnd { error } => state.attempt_error = error,
             EngineEvent::SessionId(id) => self.adopt_session_id(state, &id, true),
             EngineEvent::Usage(usage) => {
-                let gen_ms = state.take_gen_ms();
+                // A window-only announcement carries no token counters; never
+                // consume the turn's open generation timer on it.
+                let gen_ms = if is_window_only_usage(&usage) {
+                    None
+                } else {
+                    state.take_gen_ms()
+                };
                 state.push_with_gen_ms(
                     &self.sink,
                     &self.run_id,
@@ -488,4 +494,20 @@ impl TurnCore {
             gen_ms,
         );
     }
+}
+
+/// True when a `Usage` event announces only context window metadata (no token
+/// counters and no `context_usage`), so emitting it mid-handshake or early in a
+/// turn must not consume the turn's generation timer (`gen_ms`).
+fn is_window_only_usage(usage: &Value) -> bool {
+    let Some(obj) = usage.as_object() else {
+        return false;
+    };
+    !obj.is_empty()
+        && obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "model_context_window" | "context_window" | "contextWindow"
+            )
+        })
 }

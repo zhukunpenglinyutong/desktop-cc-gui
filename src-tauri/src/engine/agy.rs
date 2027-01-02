@@ -4,7 +4,43 @@ use super::{
 };
 use crate::engine::usage::attach_context_window;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// Normalize and filter granted additional directories for Antigravity ACP:
+/// keep only existing directories, deduplicate (including canonical paths),
+/// and exclude the primary workspace root. Shared by launch (`--add-dir`),
+/// ACP session setup (`additionalDirectories`), and client `fs/*` confinement.
+pub(crate) fn normalized_additional_dirs(workspace: &Path, dirs: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let workspace_raw = workspace.to_string_lossy().trim().to_string();
+    if !workspace_raw.is_empty() {
+        seen.insert(workspace_raw);
+    }
+    if let Ok(canon) = std::fs::canonicalize(workspace) {
+        seen.insert(canon.to_string_lossy().into_owned());
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_dir() {
+            eprintln!("[agy] skipping a granted root that is not a directory");
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if canon_str != trimmed && !seen.insert(canon_str) {
+                continue;
+            }
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
 
 /// Antigravity CLI (`agy`) home: `$ANTIGRAVITY_HOME` or `~/.gemini/antigravity-cli`.
 pub(crate) fn agy_home() -> PathBuf {
@@ -45,17 +81,12 @@ impl Engine for AgyEngine {
         if self.resolve_permission(req.permission.as_deref()) == "bypass" {
             cmd.arg("--dangerously-skip-permissions");
         }
-        let mut seen_dirs = std::collections::HashSet::new();
         let workspace = req.workspace.to_string_lossy();
-        if !workspace.is_empty() && seen_dirs.insert(workspace.to_string()) {
+        if !workspace.is_empty() {
             cmd.arg("--add-dir");
             cmd.arg(req.workspace.as_os_str());
         }
-        for dir in &req.additional_dirs {
-            let dir = dir.trim();
-            if dir.is_empty() || !seen_dirs.insert(dir.to_string()) {
-                continue;
-            }
+        for dir in normalized_additional_dirs(&req.workspace, &req.additional_dirs) {
             cmd.arg("--add-dir");
             cmd.arg(dir);
         }
@@ -567,8 +598,21 @@ mod tests {
 
     #[test]
     fn host_command_launches_agy_acp_with_dirs_and_bypass() {
+        let root = std::env::temp_dir().join(format!("ccgui-agy-host-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        let extra = root.join("extra");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
         let mut request = req(Some("bypass"));
-        request.additional_dirs = vec!["/tmp/ws".into(), "/extra".into()];
+        request.workspace = ws.clone();
+        request.additional_dirs = vec![
+            ws.to_string_lossy().into_owned(),
+            extra.to_string_lossy().into_owned(),
+            extra.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ];
         let built = AgyEngine.host_command(&request, "agy").unwrap();
         assert!(built.keep_stdin_open);
         let args: Vec<String> = built
@@ -580,8 +624,15 @@ mod tests {
         assert_eq!(&args[..2], ["acp", "--stdio"]);
         assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
         assert_eq!(args.iter().filter(|a| *a == "--add-dir").count(), 2);
-        assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/ws"]));
-        assert!(args.windows(2).any(|w| w == ["--add-dir", "/extra"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--add-dir", &ws.to_string_lossy()]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--add-dir", &extra.to_string_lossy()]));
+        assert!(!args
+            .windows(2)
+            .any(|w| w == ["--add-dir", &missing.to_string_lossy()]));
 
         let auto_args: Vec<String> = AgyEngine
             .host_command(&req(Some("auto")), "agy")
@@ -592,5 +643,7 @@ mod tests {
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(!auto_args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

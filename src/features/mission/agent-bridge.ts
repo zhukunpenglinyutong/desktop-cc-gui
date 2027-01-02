@@ -1,3 +1,4 @@
+import i18n from "@/lib/i18n";
 import { listenMissionAgentEvents, type EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { missionId } from "./ids";
@@ -149,6 +150,30 @@ export function runMissionAgentPrompt(
           if (data?.role === "assistant" && typeof data.text === "string") {
             messageText = data.text;
           }
+          break;
+        }
+        case "question": {
+          // Non-interactive mission/orchestrator runs have no approval UI:
+          // explicitly cancel any pending ask (never auto-approve) and fail
+          // immediately with a clear reason instead of hanging until timeout.
+          const data = event.data as {
+            requestId?: string;
+            permission?: { toolName?: string };
+            input?: { questions?: Array<{ question?: string }> };
+          } | null;
+          const requestId = data?.requestId?.trim();
+          if (requestId) {
+            void ipc.answerQuestion(event.runId, requestId, null).catch(() => {});
+          }
+          const detail =
+            data?.permission?.toolName?.trim() ||
+            data?.input?.questions?.[0]?.question?.trim() ||
+            "";
+          handle?.interrupt();
+          const reason = detail
+            ? i18n.t("mission.errorInteractiveApprovalRequiredDetail", { detail })
+            : i18n.t("mission.errorInteractiveApprovalRequired");
+          fail(new Error(reason));
           break;
         }
         case "error": {

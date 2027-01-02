@@ -65,7 +65,7 @@ export interface QuestionSpec {
   header: string;
   multiSelect?: boolean;
   allowOther?: boolean;
-  options: { label: string; description?: string; preview?: string }[];
+  options: { value?: string; label: string; description?: string; preview?: string }[];
 }
 
 export const AGENT_STATUS_ROLE = "__agent_status__";

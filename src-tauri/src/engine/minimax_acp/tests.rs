@@ -179,12 +179,15 @@ async fn parked_permission_answers_through_the_registry_context() {
         .cloned()
         .expect("the permission ask stays parked until the user answers");
     assert_eq!(parked["questions"][0]["question"], "Run rm -rf?");
+    assert_eq!(parked["questions"][0]["allowOther"], false);
+    assert_eq!(parked["questions"][0]["options"][0]["value"], "allow_once");
     assert_eq!(parked["questions"][0]["options"][0]["label"], "Allow once");
-    // The card payload the frontend renders, plus the context the answer
-    // command reads (`input.get("minimaxAcp")`).
+    assert!(parked["questions"][0]["options"][0].get("description").is_none());
+    assert_eq!(parked["minimaxAcp"]["kinds"]["allow_once"], "allow_once");
+    // Stable optionId match (primary path) and legacy unambiguous label match.
     let frame = answer_frame(
         &parked["minimaxAcp"],
-        Some(&json!({"Run rm -rf?": "Reject"})),
+        Some(&json!({"Run rm -rf?": "reject"})),
     )
     .unwrap();
     assert_eq!(
@@ -195,12 +198,22 @@ async fn parked_permission_answers_through_the_registry_context() {
             "result": { "outcome": { "outcome": "selected", "optionId": "reject" } },
         })
     );
-    // Dismissal cancels; an unknown label keeps the card answerable.
+    let legacy_frame = answer_frame(
+        &parked["minimaxAcp"],
+        Some(&json!({"Run rm -rf?": "Reject"})),
+    )
+    .unwrap();
+    assert_eq!(legacy_frame, frame);
+    // Dismissal and any unmatched answer both cancel safely.
     assert_eq!(
         answer_frame(&parked["minimaxAcp"], None).unwrap()["result"],
         json!({ "outcome": { "outcome": "cancelled" } })
     );
-    assert!(answer_frame(&parked["minimaxAcp"], Some(&json!({"Run rm -rf?": "nuke"}))).is_err());
+    assert_eq!(
+        answer_frame(&parked["minimaxAcp"], Some(&json!({"Run rm -rf?": "nuke"}))).unwrap()
+            ["result"],
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
     core.sink.flush();
     assert!(emitter.0.lock().unwrap().join(" ").contains("minimaxAcp"));
     // An ask with no answerable options releases the CLI inline.
@@ -211,6 +224,101 @@ async fn parked_permission_answers_through_the_registry_context() {
     assert!(release.is_some());
     assert_eq!(
         release.unwrap()["result"],
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
+}
+
+#[tokio::test]
+async fn duplicate_permission_labels_route_by_stable_option_id_and_cancel_on_ambiguity() {
+    let (core, registry, _emitter) = test_core("minimax");
+    let mut state = TurnState::new(None);
+    let params = json!({
+        "toolCall": { "toolCallId": "call-dup", "title": "Run tool" },
+        "options": [
+            { "optionId": "allow_once_id", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "allow_always_id", "name": "Allow", "kind": "allow_always" },
+        ],
+    });
+    assert!(park_permission_for(&core, &mut state, &json!(11), &params, "Antigravity").is_none());
+    let parked = registry
+        .get("test-run")
+        .unwrap()
+        .questions
+        .lock()
+        .unwrap()
+        .get("11")
+        .cloned()
+        .unwrap();
+    let ctx = &parked["minimaxAcp"];
+    assert_eq!(parked["questions"][0]["options"][0]["value"], "allow_once_id");
+    assert_eq!(parked["questions"][0]["options"][1]["value"], "allow_always_id");
+
+    // Picking the first or second "Allow" resolves to its exact stable optionId.
+    assert_eq!(
+        answer_frame(ctx, Some(&json!({ "Run tool": "allow_once_id" }))).unwrap()["result"],
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow_once_id" } })
+    );
+    assert_eq!(
+        answer_frame(ctx, Some(&json!({ "Run tool": "allow_always_id" }))).unwrap()["result"],
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow_always_id" } })
+    );
+    // Sending only the ambiguous display label "Allow" cannot match uniquely -> cancel.
+    assert_eq!(
+        answer_frame(ctx, Some(&json!({ "Run tool": "Allow" }))).unwrap()["result"],
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
+
+    // Swapped option order still resolves by stable optionId.
+    let swapped = json!({
+        "toolCall": { "toolCallId": "call-swap", "title": "Run tool" },
+        "options": [
+            { "optionId": "allow_always_id", "name": "Allow", "kind": "allow_always" },
+            { "optionId": "allow_once_id", "name": "Allow", "kind": "allow_once" },
+        ],
+    });
+    assert!(park_permission_for(&core, &mut state, &json!(12), &swapped, "Antigravity").is_none());
+    let swapped_ctx = &registry
+        .get("test-run")
+        .unwrap()
+        .questions
+        .lock()
+        .unwrap()
+        .get("12")
+        .cloned()
+        .unwrap()["minimaxAcp"];
+    assert_eq!(
+        answer_frame(swapped_ctx, Some(&json!({ "Run tool": "allow_once_id" }))).unwrap()["result"],
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow_once_id" } })
+    );
+    assert_eq!(
+        answer_frame(swapped_ctx, Some(&json!({ "Run tool": "allow_always_id" }))).unwrap()
+            ["result"],
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow_always_id" } })
+    );
+
+    // Duplicate optionId cannot uniquely map -> release inline with cancelled
+    // instead of rendering a misleading button, and answer_frame also cancels
+    // defensively if passed an ambiguous id.
+    let dup_id = json!({
+        "toolCall": { "toolCallId": "call-dup-id", "title": "Run tool" },
+        "options": [
+            { "optionId": "same_id", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "same_id", "name": "Allow always", "kind": "allow_always" },
+        ],
+    });
+    let inline_cancel =
+        park_permission_for(&core, &mut state, &json!(13), &dup_id, "Antigravity")
+            .expect("all-duplicate optionIds must cancel inline without parking");
+    assert_eq!(
+        inline_cancel["result"],
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
+    assert_eq!(
+        answer_frame(
+            &json!({ "rpcId": 13, "optionIds": [], "ambiguousOptionIds": ["same_id"] }),
+            Some(&json!({ "Run tool": "same_id" })),
+        )
+        .unwrap()["result"],
         json!({ "outcome": { "outcome": "cancelled" } })
     );
 }

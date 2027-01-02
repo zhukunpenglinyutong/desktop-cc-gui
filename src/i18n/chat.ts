@@ -58,6 +58,46 @@ export function chatMessages(text: Localize) {
       "The Qoder model ID contains characters that cannot be passed safely to the CLI.",
       "Qoder 모델 ID에 CLI로 안전하게 전달할 수 없는 문자가 포함되어 있습니다.",
     ),
+    agyAcpUnsupported: text(
+      "当前 Antigravity CLI 版本不支持 ACP 模式，请升级 agy 后重试。",
+      "This Antigravity CLI version does not support ACP mode. Please upgrade agy and retry.",
+      "현재 Antigravity CLI 버전은 ACP 모드를 지원하지 않습니다. agy를 업그레이드한 후 다시 시도하세요.",
+    ),
+    agyResumeUnsupported: text(
+      "当前 Antigravity CLI 不支持 ACP 会话续聊（loadSession），请新建会话或升级 agy。",
+      "This Antigravity CLI does not advertise ACP session resume (loadSession). Start a new chat or upgrade agy.",
+      "현재 Antigravity CLI는 ACP 세션 재개(loadSession)를 지원하지 않습니다. 새 대화를 시작하거나 agy를 업그레이드하세요.",
+    ),
+    agyStopRefusal: text(
+      "Antigravity 拒绝了本次请求。已保留已有回复，排队消息已暂停。",
+      "Antigravity refused this request. Any partial reply was kept and queued messages are paused.",
+      "Antigravity가 이 요청을 거부했습니다. 부분 응답은 유지되었으며 대기 중인 메시지는 일시 중지되었습니다.",
+    ),
+    agyStopMaxTokens: text(
+      "回复达到最大输出长度而被截断。已保留已有回复，排队消息已暂停。",
+      "The reply stopped because it reached the maximum output length. Partial output was kept and queued messages are paused.",
+      "최대 출력 길이에 도달하여 응답이 잘렸습니다. 부분 응답은 유지되었으며 대기 중인 메시지는 일시 중지되었습니다.",
+    ),
+    agyStopMaxTurnRequests: text(
+      "本轮达到最大请求次数限制而中止。已保留已有回复，排队消息已暂停。",
+      "This turn stopped after reaching the maximum request limit. Partial output was kept and queued messages are paused.",
+      "이번 턴의 최대 요청 횟수 제한에 도달해 중단되었습니다. 부분 응답은 유지되었으며 대기 중인 메시지는 일시 중지되었습니다.",
+    ),
+    agyStopCancelled: text(
+      "本轮被 Antigravity 服务端取消。已保留已有回复，排队消息已暂停。",
+      "This turn was cancelled by Antigravity. Any partial reply was kept and queued messages are paused.",
+      "Antigravity에서 이번 턴이 취소되었습니다. 부분 응답은 유지되었으며 대기 중인 메시지는 일시 중지되었습니다.",
+    ),
+    agyHeadlessPermissionCancelled: text(
+      "后台任务无法进行交互式权限审批，已自动取消该操作。",
+      "Background runs cannot prompt for interactive permission approval; the action was cancelled.",
+      "백그라운드 작업에서는 대화형 권한 승인을 받을 수 없어 작업이 취소되었습니다.",
+    ),
+    agyStopOther: text(
+      "Antigravity 非正常结束了本轮对话（{{reason}}）。已保留已有回复，排队消息已暂停。",
+      "Antigravity ended the turn abnormally ({{reason}}). Partial output was kept and queued messages are paused.",
+      "Antigravity가 이번 턴을 비정상적으로 종료했습니다({{reason}}). 부분 응답은 유지되었으며 대기 중인 메시지는 일시 중지되었습니다.",
+    ),
     notifyErrorBodyFallback: text(
       "对话执行遇到错误，请查看详情",
       "Encountered an error during conversation, click to view details",
@@ -751,6 +791,11 @@ export function chatMessages(text: Localize) {
       "OMP 请求执行一个需要确认的操作",
       "OMP wants to run an action that requires confirmation",
       "OMP가 확인이 필요한 작업을 실행하려고 합니다",
+    ),
+    acpPermissionFallbackTitle: text(
+      "{{brand}} 请求执行一个需要确认的操作",
+      "{{brand}} wants to run an action that requires confirmation",
+      "{{brand}}에서 확인이 필요한 작업을 실행하려고 합니다",
     ),
     ompPermissionAllowOnce: text("仅允许这一次", "Allow this time only", "이번 한 번만 허용"),
     ompPermissionAllowAlways: text("始终允许此类操作", "Always allow this action", "이 작업을 항상 허용"),

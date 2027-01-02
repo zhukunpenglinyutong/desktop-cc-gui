@@ -74,9 +74,15 @@ impl PendingRpc<'_> {
         &mut self,
         process: &mut AcpProcess,
         session: Option<&str>,
+        cancel_frames: &mut (dyn FnMut() -> Vec<Value> + Send),
     ) -> Result<(), String> {
         match (self.cancel_sent_at, session) {
             (None, Some(session_id)) => {
+                // Per ACP prompt-turn cancellation spec, reply `cancelled` to
+                // every pending permission request before/alongside `session/cancel`.
+                for frame in cancel_frames() {
+                    let _ = process.write_line(&frame).await;
+                }
                 let _ = process
                     .notify("session/cancel", json!({ "sessionId": session_id }))
                     .await;
@@ -118,6 +124,33 @@ impl AcpProcess {
         cancel_session_id: Option<&str>,
         router: &mut LineRouter<'_>,
     ) -> Result<Value, String> {
+        let mut no_cancel_frames = Vec::new;
+        self.routed_with_cancel(
+            method,
+            params,
+            timeout_dur,
+            killed,
+            cancel_session_id,
+            router,
+            &mut no_cancel_frames,
+        )
+        .await
+    }
+
+    /// Same as [`Self::routed`], plus a hook that supplies JSON-RPC frames
+    /// (such as `cancelled` replies for pending `session/request_permission`
+    /// requests) to emit right when `session/cancel` is triggered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn routed_with_cancel(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout_dur: impl Into<Option<Duration>>,
+        killed: &AtomicBool,
+        cancel_session_id: Option<&str>,
+        router: &mut LineRouter<'_>,
+        cancel_frames: &mut (dyn FnMut() -> Vec<Value> + Send),
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         self.write_frame(&jsonrpc_request(id, method, params), Some(killed))
@@ -132,7 +165,9 @@ impl AcpProcess {
         };
         loop {
             if killed.load(Ordering::SeqCst) {
-                pending.interrupt(self, cancel_session_id).await?;
+                pending
+                    .interrupt(self, cancel_session_id, cancel_frames)
+                    .await?;
             }
             match self.read_step(&mut pending).await? {
                 ReadStep::Retry => continue,

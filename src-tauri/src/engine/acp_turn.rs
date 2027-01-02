@@ -128,7 +128,9 @@ async fn drive(
         .set_stdin(&core.run_id, Arc::clone(&spawned.acp.stdin));
     let acp = &mut spawned.acp;
     let result = match core.engine_id.as_str() {
-        "agy" => agy_acp::handshake_and_prompt(acp, core, state, req, killed).await,
+        "agy" => {
+            agy_acp::handshake_and_prompt(acp, core, state, req, killed, &spawned.stderr_buf).await
+        }
         "omp" => omp_acp::handshake_and_prompt(acp, core, state, req, killed).await,
         "grok" => ChatDriver::Grok.prompt(acp, core, state, req, killed).await,
         "kimi" => ChatDriver::Kimi.prompt(acp, core, state, req, killed).await,

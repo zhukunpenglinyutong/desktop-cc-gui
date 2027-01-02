@@ -19,18 +19,19 @@
 //! - Conversations still persist to `~/.gemini/antigravity-cli/conversations/<id>.db`,
 //!   so existing history reading in `history/agy.rs` works unchanged.
 
-use std::collections::HashSet;
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
-use super::agy::AgyEngine;
+use super::agy::{normalized_additional_dirs, AgyEngine};
+use super::images;
 use super::minimax_acp;
 use super::qoder_session::{
-    answer_agent_request, initialize_params, project_session_update, prompt_blocks, AcpLine,
-    AcpProcess, AcpTurnView, LineRouter, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
-    SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
+    answer_agent_request_with_roots, initialize_params, jsonrpc_result_response,
+    project_session_update, prompt_blocks, AcpLine, AcpProcess, AcpTurnView, LineRouter,
+    PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT, SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
 };
 use super::{Engine, EngineEvent, SendRequest, TurnCore, TurnState};
 
@@ -41,39 +42,131 @@ struct AgyTurnView {
     emitted_window: Option<i64>,
     context_usage: Option<Value>,
     meta_turn_usage: Option<Value>,
+    headless_permission_cancelled: bool,
 }
 
-/// Grant only existing, deduplicated additional directories (excluding the
-/// primary workspace) so a stale or duplicate grant cannot fail session setup.
-async fn existing_additional_dirs(workspace: &Path, dirs: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let workspace_raw = workspace.to_string_lossy().trim().to_string();
-    if !workspace_raw.is_empty() {
-        seen.insert(workspace_raw);
-    }
-    if let Ok(canon) = tokio::fs::canonicalize(workspace).await {
-        seen.insert(canon.to_string_lossy().into_owned());
-    }
-    let mut out = Vec::new();
-    for dir in dirs {
-        let trimmed = dir.trim();
-        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
-            continue;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgyCapabilities {
+    load_session: bool,
+    image_blocks: bool,
+    additional_directories: bool,
+}
+
+impl Default for AgyCapabilities {
+    fn default() -> Self {
+        Self {
+            load_session: true,
+            image_blocks: true,
+            additional_directories: true,
         }
-        match tokio::fs::metadata(trimmed).await {
-            Ok(metadata) if metadata.is_dir() => {
-                if let Ok(canon) = tokio::fs::canonicalize(trimmed).await {
-                    let canon_str = canon.to_string_lossy().into_owned();
-                    if canon_str != trimmed && !seen.insert(canon_str) {
-                        continue;
-                    }
+    }
+}
+
+impl AgyCapabilities {
+    fn from_initialize(result: &Value) -> Self {
+        let Some(caps) = result
+            .get("agentCapabilities")
+            .or_else(|| result.get("agent_capabilities"))
+            .filter(|v| v.is_object())
+        else {
+            return Self::default();
+        };
+
+        let session_caps = caps
+            .get("sessionCapabilities")
+            .or_else(|| caps.get("session_capabilities"))
+            .and_then(Value::as_object);
+        let load_cap_present = session_caps.is_some_and(|sc| {
+            sc.get("load")
+                .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+        });
+        let load_flag = caps
+            .get("loadSession")
+            .or_else(|| caps.get("load_session"))
+            .and_then(Value::as_bool);
+        let load_session = match load_flag {
+            Some(flag) => flag || load_cap_present,
+            None => {
+                if let Some(sc) = session_caps {
+                    sc.get("load")
+                        .map(|v| !v.is_null() && v.as_bool() != Some(false))
+                        .unwrap_or(true)
+                } else {
+                    true
                 }
-                out.push(trimmed.to_string());
             }
-            _ => eprintln!("[agy] skipping a granted root that is not a directory"),
+        };
+
+        let prompt_caps = caps
+            .get("promptCapabilities")
+            .or_else(|| caps.get("prompt_capabilities"));
+        let image_blocks = prompt_caps
+            .and_then(|pc| pc.get("image"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let additional_directories = session_caps
+            .and_then(|sc| {
+                sc.get("additionalDirectories")
+                    .or_else(|| sc.get("additional_directories"))
+            })
+            .map(|v| !v.is_null() && v.as_bool() != Some(false))
+            .unwrap_or(true);
+
+        Self {
+            load_session,
+            image_blocks,
+            additional_directories,
         }
     }
-    out
+}
+
+fn looks_like_unsupported_acp_subcommand(error: &str, stderr_buf: &Mutex<String>) -> bool {
+    let stderr = stderr_buf
+        .lock()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let lower_err = error.to_ascii_lowercase();
+    let combined = format!("{lower_err}\n{stderr}");
+    combined.contains("unknown command")
+        || combined.contains("unknown subcommand")
+        || combined.contains("unrecognized subcommand")
+        || combined.contains("invalid subcommand")
+        || combined.contains("flag provided but not defined: -stdio")
+        || combined.contains("unknown flag: --stdio")
+}
+
+fn build_prompt_blocks(req: &SendRequest, caps: AgyCapabilities) -> Result<Vec<Value>, String> {
+    if req.images.is_empty() {
+        return Ok(vec![json!({ "type": "text", "text": req.prompt })]);
+    }
+    if caps.image_blocks {
+        // Send native ACP image blocks for visual understanding while keeping
+        // lightweight `AGY_IMAGE_MARKER` + `<image path="...">` tags in the
+        // companion text block so history reload/export recovers both mixed
+        // and image-only user turns.
+        let companion = images::agy_acp_text_with_image_refs(&req.prompt, &req.images, &req.workspace);
+        prompt_blocks(&companion, &req.images, &req.workspace)
+    } else {
+        // Fallback for older ACP builds advertising `promptCapabilities.image: false`.
+        let fallback = images::agy_prompt_with_images(&req.prompt, &req.images, &req.workspace);
+        Ok(vec![json!({ "type": "text", "text": fallback })])
+    }
+}
+
+fn pending_permission_cancel_frames(core: &TurnCore) -> Vec<Value> {
+    let Some(entry) = core.registry.get(&core.run_id) else {
+        return Vec::new();
+    };
+    let Ok(questions) = entry.questions.lock() else {
+        return Vec::new();
+    };
+    questions
+        .values()
+        .filter_map(|input| input.pointer("/minimaxAcp/rpcId"))
+        .filter(|id| !id.is_null())
+        .map(|id| jsonrpc_result_response(id, json!({ "outcome": { "outcome": "cancelled" } })))
+        .collect()
 }
 
 pub(super) async fn handshake_and_prompt(
@@ -82,37 +175,74 @@ pub(super) async fn handshake_and_prompt(
     state: &mut TurnState,
     req: &SendRequest,
     killed: &AtomicBool,
+    stderr_buf: &Mutex<String>,
 ) -> Result<Option<Value>, String> {
     let mut view = AgyTurnView::default();
 
-    // Initialize before opening or resuming a session.
-    acp.routed(
-        "initialize",
-        initialize_params(),
-        RPC_HANDSHAKE_TIMEOUT,
-        killed,
-        None,
-        &mut |_| None,
-    )
-    .await?;
+    // Initialize before opening or resuming a session and inspect advertised capabilities.
+    let init_result = match acp
+        .routed(
+            "initialize",
+            initialize_params(),
+            RPC_HANDSHAKE_TIMEOUT,
+            killed,
+            None,
+            &mut |_| None,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            // When an older CLI exits immediately on an unknown `acp` subcommand,
+            // stdout EOF can win the race against the background stderr reader by
+            // a few milliseconds. Give the stderr capture a brief chance to land.
+            for _ in 0..10 {
+                if looks_like_unsupported_acp_subcommand(&error, stderr_buf) {
+                    return Err("CCGUI_AGY_ACP_UNSUPPORTED".to_string());
+                }
+                let has_stderr = stderr_buf
+                    .lock()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if has_stderr {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if looks_like_unsupported_acp_subcommand(&error, stderr_buf) {
+                return Err("CCGUI_AGY_ACP_UNSUPPORTED".to_string());
+            }
+            return Err(error);
+        }
+    };
+    let caps = AgyCapabilities::from_initialize(&init_result);
 
-    let (session_id, mut config) = attach_session(acp, req, killed, &mut view).await?;
+    let granted_dirs = normalized_additional_dirs(&req.workspace, &req.additional_dirs);
+    let allowed_roots: Vec<PathBuf> = granted_dirs.iter().map(PathBuf::from).collect();
+
+    let (session_id, mut config) =
+        attach_session(acp, req, killed, &mut view, caps, &granted_dirs).await?;
     core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
     flush_early_window(core, state, &mut view);
 
     configure_session(acp, core, state, req, &session_id, &mut config, killed, &mut view).await?;
     flush_early_window(core, state, &mut view);
 
-    let blocks = prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
+    // Clear any prior-turn metadata before the active prompt turn starts.
+    view.meta_turn_usage = None;
+
+    let blocks = build_prompt_blocks(req, caps)?;
     let workspace = req.workspace.clone();
     let result = {
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
                 // Record `usage_update` in turn view without emitting a
-                // mid-turn token report: frontend `addTurnUsage` sums every
-                // non-zero `usage` event of a run, and backend `take_gen_ms`
-                // consumes generation time on the first `Usage` event.
-                if record_usage_update(&mut view, params).is_some() {
+                // mid-turn token report (preventing addTurnUsage double-counting);
+                // if this is the first window announcement (e.g. session/new
+                // arrived with no config changes before prompt), emit a
+                // window-only frame immediately.
+                if record_usage_update(&mut view, params, true).is_some() {
+                    flush_early_window(core, state, &mut view);
                     return None;
                 }
                 project_session_update(core, state, &mut view.acp_view, params);
@@ -120,28 +250,89 @@ pub(super) async fn handshake_and_prompt(
             }
             AcpLine::AgentRequest { id, method, params } => match method.as_str() {
                 "session/request_permission" => {
-                    minimax_acp::park_permission_for(core, state, id, params, "Antigravity")
+                    if killed.load(Ordering::SeqCst) {
+                        // Local stop already armed: reply cancelled immediately
+                        // so a late permission ask never parks a zombie card.
+                        Some(jsonrpc_result_response(
+                            id,
+                            json!({ "outcome": { "outcome": "cancelled" } }),
+                        ))
+                    } else if !core.sink.is_chat() {
+                        // Headless runs (mission workbench, orchestrator, plugin)
+                        // have no interactive approval UI: cancel immediately,
+                        // never auto-approve and never hang until timeout.
+                        view.headless_permission_cancelled = true;
+                        core.dispatch_event(
+                            state,
+                            EngineEvent::Warn("CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED".into()),
+                        );
+                        Some(jsonrpc_result_response(
+                            id,
+                            json!({ "outcome": { "outcome": "cancelled" } }),
+                        ))
+                    } else {
+                        minimax_acp::park_permission_for(core, state, id, params, "Antigravity")
+                    }
                 }
-                _ => Some(answer_agent_request(&workspace, id, method, params)),
+                _ => Some(answer_agent_request_with_roots(
+                    &workspace,
+                    &allowed_roots,
+                    id,
+                    method,
+                    params,
+                )),
             },
             _ => None,
         };
-        acp.routed(
+        let mut cancel_frames = || pending_permission_cancel_frames(core);
+        acp.routed_with_cancel(
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": blocks }),
             PROMPT_TIMEOUT,
             killed,
             Some(&session_id),
             &mut router,
+            &mut cancel_frames,
         )
         .await?
     };
+
+    if killed.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
 
     let final_usage = finalize_usage(&view, &result);
     if let Some(usage) = final_usage.clone() {
         core.dispatch_event(state, EngineEvent::Usage(usage));
     }
+
+    if let Some(error) = stop_reason_error(&result, view.headless_permission_cancelled) {
+        return Err(error);
+    }
+
     Ok(final_usage)
+}
+
+fn stop_reason_error(result: &Value, headless_permission_cancelled: bool) -> Option<String> {
+    let reason = result
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    match reason {
+        "" | "end_turn" => None,
+        "refusal" => Some("CCGUI_AGY_STOP_REFUSAL".to_string()),
+        "max_tokens" => Some("CCGUI_AGY_STOP_MAX_TOKENS".to_string()),
+        "max_turn_requests" => Some("CCGUI_AGY_STOP_MAX_TURN_REQUESTS".to_string()),
+        "cancelled" => {
+            if headless_permission_cancelled {
+                Some("CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED".to_string())
+            } else {
+                Some("CCGUI_AGY_STOP_CANCELLED".to_string())
+            }
+        }
+        other => Some(format!("CCGUI_AGY_STOP_OTHER:{other}")),
+    }
 }
 
 async fn attach_session(
@@ -149,15 +340,16 @@ async fn attach_session(
     req: &SendRequest,
     killed: &AtomicBool,
     view: &mut AgyTurnView,
+    caps: AgyCapabilities,
+    granted_dirs: &[String],
 ) -> Result<(String, Value), String> {
     let cwd = req.workspace.to_string_lossy().into_owned();
-    let dirs = existing_additional_dirs(&req.workspace, &req.additional_dirs).await;
     let mut handshake_router = |line: &AcpLine| {
         // Capture early `usage_update` frames without projecting replayed
-        // history chunks from `session/load` into the current turn.
+        // history chunks from `session/load` or adopting prior-turn billing.
         if let AcpLine::Notification { method, params } = line {
             if method == "session/update" {
-                let _ = record_usage_update(view, params);
+                let _ = record_usage_update(view, params, false);
             }
         }
         None
@@ -169,13 +361,16 @@ async fn attach_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if !caps.load_session {
+            return Err("CCGUI_AGY_RESUME_UNSUPPORTED".to_string());
+        }
         let mut params = json!({
             "sessionId": id,
             "cwd": cwd,
             "mcpServers": [],
         });
-        if !dirs.is_empty() {
-            params["additionalDirectories"] = json!(dirs);
+        if caps.additional_directories && !granted_dirs.is_empty() {
+            params["additionalDirectories"] = json!(granted_dirs);
         }
         let result = acp
             .routed(
@@ -196,8 +391,8 @@ async fn attach_session(
         "cwd": cwd,
         "mcpServers": [],
     });
-    if !dirs.is_empty() {
-        params["additionalDirectories"] = json!(dirs);
+    if caps.additional_directories && !granted_dirs.is_empty() {
+        params["additionalDirectories"] = json!(granted_dirs);
     }
     let result = acp
         .routed(
@@ -277,7 +472,7 @@ async fn set_config_option(
     let mut router: Box<LineRouter<'_>> = Box::new(|line: &AcpLine| {
         if let AcpLine::Notification { method, params } = line {
             if method == "session/update" {
-                let _ = record_usage_update(view, params);
+                let _ = record_usage_update(view, params, false);
             }
         }
         None
@@ -303,7 +498,7 @@ async fn set_mode(
     let mut router: Box<LineRouter<'_>> = Box::new(|line: &AcpLine| {
         if let AcpLine::Notification { method, params } = line {
             if method == "session/update" {
-                let _ = record_usage_update(view, params);
+                let _ = record_usage_update(view, params, false);
             }
         }
         None
@@ -498,18 +693,22 @@ fn map_thought_level(requested: &str, config: &Value) -> String {
 }
 
 /// Consume one ACP `session/update` notification if it is a `usage_update`.
-/// Returns the occupancy usage payload to emit when valid fields are present.
-fn record_usage_update(view: &mut AgyTurnView, params: &Value) -> Option<Value> {
+/// When `in_prompt` is false (handshake / `session/load` replay), only update
+/// occupancy and context window — never adopt prior-turn `_meta.antigravity.turnUsage`
+/// as this turn's billed usage.
+fn record_usage_update(view: &mut AgyTurnView, params: &Value, in_prompt: bool) -> Option<Value> {
     let update = params.get("update").unwrap_or(params);
     if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
         return None;
     }
 
-    if let Some(turn_usage) = update
-        .pointer("/_meta/antigravity/turnUsage")
-        .filter(|v| v.is_object())
-    {
-        view.meta_turn_usage = Some(turn_usage.clone());
+    if in_prompt {
+        if let Some(turn_usage) = update
+            .pointer("/_meta/antigravity/turnUsage")
+            .filter(|v| v.is_object())
+        {
+            view.meta_turn_usage = Some(turn_usage.clone());
+        }
     }
 
     let size = update
@@ -544,10 +743,13 @@ fn record_usage_update(view: &mut AgyTurnView, params: &Value) -> Option<Value> 
 }
 
 /// Extract per-turn billed usage from `session/prompt`'s `result.usage` (or
-/// fallback `_meta.antigravity.turnUsage` on the last `usage_update`).
+/// fallback `_meta.antigravity.turnUsage` on the current turn's `usage_update`).
+/// Normalizes cache tokens when the CLI includes `cachedReadTokens` inside
+/// `inputTokens` (`inputTokens + outputTokens == totalTokens`) so downstream
+/// breakdown segments never double-count cache hits.
 fn parse_turn_usage(raw: &Value, context_window: Option<i64>) -> Option<Value> {
     let usage = raw.as_object()?;
-    let input = usage.get("inputTokens").and_then(Value::as_u64);
+    let reported_input = usage.get("inputTokens").and_then(Value::as_u64);
     let output = usage.get("outputTokens").and_then(Value::as_u64);
     let cached_read = usage.get("cachedReadTokens").and_then(Value::as_u64);
     let cached_write = usage.get("cachedWriteTokens").and_then(Value::as_u64);
@@ -555,7 +757,7 @@ fn parse_turn_usage(raw: &Value, context_window: Option<i64>) -> Option<Value> {
         .get("totalTokens")
         .and_then(Value::as_u64)
         .or_else(|| {
-            let sum = input.unwrap_or(0)
+            let sum = reported_input.unwrap_or(0)
                 + output.unwrap_or(0)
                 + cached_read.unwrap_or(0)
                 + cached_write.unwrap_or(0);
@@ -564,6 +766,16 @@ fn parse_turn_usage(raw: &Value, context_window: Option<i64>) -> Option<Value> {
     if total == 0 {
         return None;
     }
+    let input = match (reported_input, cached_read) {
+        (Some(inp), Some(cr))
+            if cr > 0
+                && inp >= cr
+                && inp.saturating_add(output.unwrap_or(0)) == total =>
+        {
+            Some(inp - cr)
+        }
+        (inp, _) => inp,
+    };
     let mut out = Map::new();
     out.insert("totalTokens".to_string(), json!(total));
     if let Some(n) = input {
@@ -586,11 +798,13 @@ fn parse_turn_usage(raw: &Value, context_window: Option<i64>) -> Option<Value> {
 
 /// Merge end-of-turn billed usage (`session/prompt` result) with the real
 /// context-window occupancy reported by `usage_update { used, size }`:
-/// - Top-level carries the turn's full breakdown (input/output/cache) for the
-///   message readout and usage ledger, plus `model_context_window`.
-/// - `context_usage` carries the latest `usage_update` occupancy so multi-step
-///   tool turns do not inflate the context gauge with summed billing tokens.
-/// - When no billed usage is present (or zero), fall back to `context_usage`.
+/// - Top-level carries ONLY this turn's billed breakdown (from `result.usage`,
+///   falling back to this turn's `_meta.antigravity.turnUsage` when `result.usage`
+///   is absent or empty `{}`), plus `model_context_window`.
+/// - `context_usage` carries the latest `usage_update` occupancy (including
+///   historical occupancy from `session/load` or an explicit `used: 0` reset)
+///   so the context gauge always reflects real occupancy without stamping
+///   historical occupancy as this turn's billed message usage.
 fn finalize_usage(view: &AgyTurnView, prompt_result: &Value) -> Option<Value> {
     let occupancy = view.context_usage.clone().map(|mut occ| {
         if let (Some(window), Some(obj)) = (view.context_window, occ.as_object_mut()) {
@@ -600,19 +814,34 @@ fn finalize_usage(view: &AgyTurnView, prompt_result: &Value) -> Option<Value> {
         occ
     });
 
-    let billed_source = prompt_result
+    let billed = prompt_result
         .get("usage")
-        .filter(|v| v.is_object())
-        .or(view.meta_turn_usage.as_ref());
+        .and_then(|src| parse_turn_usage(src, view.context_window))
+        .or_else(|| {
+            view.meta_turn_usage
+                .as_ref()
+                .and_then(|src| parse_turn_usage(src, view.context_window))
+        });
 
-    match billed_source.and_then(|src| parse_turn_usage(src, view.context_window)) {
+    match billed {
         Some(mut billed) => {
             if let (Some(occ), Some(obj)) = (occupancy, billed.as_object_mut()) {
                 obj.insert("context_usage".to_string(), occ);
             }
             Some(billed)
         }
-        None => occupancy,
+        None => {
+            // No per-turn billing reported: never leak historical occupancy
+            // into top-level token fields; attach it under `context_usage` only.
+            let mut out = Map::new();
+            if let Some(window) = view.context_window.filter(|&w| w > 0) {
+                out.insert("model_context_window".to_string(), json!(window));
+            }
+            if let Some(occ) = occupancy {
+                out.insert("context_usage".to_string(), occ);
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
     }
 }
 
@@ -718,7 +947,7 @@ mod tests {
                 "size": 1_048_576
             }
         });
-        let emitted = record_usage_update(&mut view, &params).expect("initial usage_update");
+        let emitted = record_usage_update(&mut view, &params, false).expect("initial usage_update");
         assert_eq!(emitted["input_tokens"], 0);
         assert_eq!(emitted["total_tokens"], 0);
         assert_eq!(emitted["model_context_window"], 1_048_576);
@@ -779,8 +1008,8 @@ mod tests {
         let params = json!({
             "toolCall": { "toolCallId": "tc-1" },
             "options": [
-                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
-                { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
+                { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "allow_always", "name": "Allow", "kind": "allow_always" }
             ]
         });
         assert!(minimax_acp::park_permission_for(
@@ -806,18 +1035,39 @@ mod tests {
             .expect("question card emitted");
         let q = &ask["data"]["input"]["questions"][0];
         assert_eq!(q["header"], "Antigravity");
-        assert_eq!(q["question"], "Antigravity 请求执行一个操作");
+        assert_eq!(q["question"], "");
+        assert_eq!(q["allowOther"], false);
+        assert_eq!(q["options"][0]["value"], "allow_once");
+        assert_eq!(q["options"][1]["value"], "allow_always");
 
         let parked = &ask["data"]["input"]["minimaxAcp"];
-        let selected = minimax_acp::answer_frame(
-            parked,
-            Some(&json!({ "Antigravity 请求执行一个操作": "Allow once" })),
-        )
-        .expect("selected response");
-        assert_eq!(selected["id"], 7);
+        assert_eq!(parked["brand"], "Antigravity");
+        assert_eq!(parked["kinds"]["allow_once"], "allow_once");
+        assert_eq!(parked["kinds"]["allow_always"], "allow_always");
+
+        let selected_first =
+            minimax_acp::answer_frame(parked, Some(&json!({ "": "allow_once" })))
+                .expect("first Allow selected by stable id");
+        assert_eq!(selected_first["id"], 7);
         assert_eq!(
-            selected["result"],
+            selected_first["result"],
             json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } })
+        );
+
+        let selected_second =
+            minimax_acp::answer_frame(parked, Some(&json!({ "": "allow_always" })))
+                .expect("second Allow selected by stable id");
+        assert_eq!(
+            selected_second["result"],
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow_always" } })
+        );
+
+        // Ambiguous display label cannot resolve uniquely -> cancel.
+        let ambiguous =
+            minimax_acp::answer_frame(parked, Some(&json!({ "": "Allow" }))).expect("cancelled");
+        assert_eq!(
+            ambiguous["result"],
+            json!({ "outcome": { "outcome": "cancelled" } })
         );
 
         let cancelled = minimax_acp::answer_frame(parked, None).expect("cancelled response");
@@ -827,8 +1077,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn existing_additional_dirs_deduplicates_and_excludes_workspace() {
+    #[test]
+    fn normalized_additional_dirs_deduplicates_and_excludes_workspace() {
         let root = std::env::temp_dir().join(format!("ccgui-agy-dirs-{}", uuid::Uuid::new_v4()));
         let ws = root.join("ws");
         let extra = root.join("extra");
@@ -837,7 +1087,7 @@ mod tests {
         std::fs::create_dir_all(&extra).unwrap();
 
         let extra_str = extra.to_string_lossy().into_owned();
-        let result = existing_additional_dirs(
+        let result = normalized_additional_dirs(
             &ws,
             &[
                 ws.to_string_lossy().into_owned(),
@@ -846,8 +1096,7 @@ mod tests {
                 missing.to_string_lossy().into_owned(),
                 String::new(),
             ],
-        )
-        .await;
+        );
         assert_eq!(result, vec![extra_str]);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -863,7 +1112,7 @@ mod tests {
                 "size": 0
             }
         });
-        let emitted = record_usage_update(&mut view, &params).expect("used still kept");
+        let emitted = record_usage_update(&mut view, &params, true).expect("used still kept");
         assert_eq!(emitted["input_tokens"], 100);
         assert!(emitted.get("model_context_window").is_none());
         assert_eq!(view.context_window, None);
@@ -893,6 +1142,7 @@ mod tests {
                     }
                 }
             }),
+            true,
         );
         // Simulate multi-step prompt result whose billed sum exceeds single-step occupancy.
         let prompt_result = json!({
@@ -918,22 +1168,205 @@ mod tests {
     }
 
     #[test]
-    fn finalize_usage_falls_back_to_meta_turn_usage_and_occupancy() {
+    fn finalize_usage_uses_turn_meta_fallback_when_result_usage_is_empty_object() {
         let mut view = AgyTurnView::default();
         let _ = record_usage_update(
             &mut view,
             &json!({
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 0,
-                    "size": 1_048_576
+                    "used": 25045,
+                    "size": 1_048_576,
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 500,
+                                "outputTokens": 50,
+                                "totalTokens": 550
+                            }
+                        }
+                    }
                 }
             }),
+            true,
+        );
+        let merged = finalize_usage(&view, &json!({ "stopReason": "end_turn", "usage": {} }))
+            .expect("fallback turnUsage must win over occupancy");
+        assert_eq!(merged["totalTokens"], 550);
+        assert_eq!(merged["inputTokens"], 500);
+        assert_eq!(merged["outputTokens"], 50);
+        assert_eq!(merged["model_context_window"], 1_048_576);
+        assert_eq!(merged["context_usage"]["input_tokens"], 25045);
+        assert_eq!(merged["context_usage"]["model_context_window"], 1_048_576);
+    }
+
+    #[test]
+    fn finalize_usage_never_stamps_historical_occupancy_as_top_level_turn_usage() {
+        let mut view = AgyTurnView::default();
+        // Handshake / session/load replay must ignore prior-turn billing metadata.
+        let _ = record_usage_update(
+            &mut view,
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 5000,
+                    "size": 1_048_576,
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 4900,
+                                "outputTokens": 100,
+                                "totalTokens": 5000
+                            }
+                        }
+                    }
+                }
+            }),
+            false,
         );
         let merged = finalize_usage(&view, &json!({"stopReason": "end_turn"}))
-            .expect("zero-used occupancy preserved");
-        assert_eq!(merged["input_tokens"], 0);
+            .expect("occupancy-only wrapper preserved");
+        assert!(merged.get("input_tokens").is_none());
+        assert!(merged.get("total_tokens").is_none());
+        assert!(merged.get("totalTokens").is_none());
         assert_eq!(merged["model_context_window"], 1_048_576);
+        assert_eq!(merged["context_usage"]["input_tokens"], 5000);
+        assert_eq!(merged["context_usage"]["model_context_window"], 1_048_576);
+    }
+
+    #[test]
+    fn parse_turn_usage_deducts_cached_read_when_included_in_input_tokens() {
+        let parsed = parse_turn_usage(
+            &json!({
+                "inputTokens": 10418,
+                "outputTokens": 589,
+                "cachedReadTokens": 8113,
+                "totalTokens": 11007
+            }),
+            Some(1_048_576),
+        )
+        .expect("parsed usage");
+        assert_eq!(parsed["inputTokens"], 2305);
+        assert_eq!(parsed["outputTokens"], 589);
+        assert_eq!(parsed["cacheRead"], 8113);
+        assert_eq!(parsed["totalTokens"], 11007);
+    }
+
+    #[tokio::test]
+    async fn acp_terminal_message_and_finish_redact_secrets() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{acp_terminal_message, finish_acp_turn};
+
+        let stderr = Mutex::new(
+            "upstream failed: Authorization: Bearer secret-jwt-123 api_key=my_secret_key sk-live-999"
+                .to_string(),
+        );
+        let from_stderr = acp_terminal_message("transport closed".to_string(), &stderr);
+        assert!(!from_stderr.contains("secret-jwt-123"));
+        assert!(!from_stderr.contains("my_secret_key"));
+        assert!(!from_stderr.contains("sk-live-999"));
+        assert!(from_stderr.contains("upstream failed"));
+
+        let from_rpc = acp_terminal_message(
+            "rpc:-32000:rejected token=super_secret_token".to_string(),
+            &Mutex::new(String::new()),
+        );
+        assert!(!from_rpc.contains("super_secret_token"));
+        assert!(from_rpc.contains("rejected"));
+
+        let (core, _registry, emitter) = test_core("agy");
+        let mut state = TurnState::new(None);
+        let killed = AtomicBool::new(false);
+        finish_acp_turn(
+            &core,
+            &mut state,
+            &killed,
+            Err("failed with sk-abc123456".to_string()),
+            None,
+        );
+        core.sink.flush();
+        let emitted = emitter.0.lock().unwrap().join(" ");
+        assert!(!emitted.contains("sk-abc123456"));
+        assert!(emitted.contains("***"));
+    }
+
+    #[test]
+    fn fs_callbacks_allow_granted_additional_dir_and_reject_escape() {
+        let root = std::env::temp_dir().join(format!("ccgui-agy-fs-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        let extra = root.join("extra");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let extra_file = extra.join("note.txt");
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&extra_file, "hello extra").unwrap();
+        std::fs::write(&outside_file, "no access").unwrap();
+
+        let allowed_roots = vec![extra.clone()];
+        let read_ok = answer_agent_request_with_roots(
+            &ws,
+            &allowed_roots,
+            &json!(1),
+            "fs/read_text_file",
+            &json!({ "path": extra_file.to_string_lossy() }),
+        );
+        assert_eq!(read_ok["result"]["content"], "hello extra");
+
+        let write_target = extra.join("nested").join("out.txt");
+        let write_ok = answer_agent_request_with_roots(
+            &ws,
+            &allowed_roots,
+            &json!(2),
+            "fs/write_text_file",
+            &json!({ "path": write_target.to_string_lossy(), "content": "written" }),
+        );
+        assert!(write_ok.get("result").is_some());
+        assert_eq!(std::fs::read_to_string(&write_target).unwrap(), "written");
+
+        let read_escape = answer_agent_request_with_roots(
+            &ws,
+            &allowed_roots,
+            &json!(3),
+            "fs/read_text_file",
+            &json!({ "path": outside_file.to_string_lossy() }),
+        );
+        assert!(read_escape.get("error").is_some());
+
+        let traversal = answer_agent_request_with_roots(
+            &ws,
+            &allowed_roots,
+            &json!(4),
+            "fs/read_text_file",
+            &json!({ "path": "../outside/secret.txt" }),
+        );
+        assert!(traversal.get("error").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capabilities_check_load_session_and_image_support() {
+        let no_load = AgyCapabilities::from_initialize(&json!({
+            "agentCapabilities": {
+                "loadSession": false,
+                "promptCapabilities": { "image": false }
+            }
+        }));
+        assert!(!no_load.load_session);
+        assert!(!no_load.image_blocks);
+
+        let full = AgyCapabilities::from_initialize(&json!({
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": { "image": true },
+                "sessionCapabilities": { "load": {}, "additionalDirectories": {} }
+            }
+        }));
+        assert!(full.load_session);
+        assert!(full.image_blocks);
+        assert!(full.additional_directories);
     }
 
     #[cfg(unix)]
@@ -989,10 +1422,17 @@ done"#,
             ..Default::default()
         };
 
-        let final_usage = handshake_and_prompt(&mut spawned.acp, &core, &mut state, &req, &killed)
-            .await
-            .expect("agy acp turn should succeed")
-            .expect("final usage present");
+        let final_usage = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("agy acp turn should succeed")
+        .expect("final usage present");
         core.sink.flush();
         teardown(&mut spawned.child).await;
 
@@ -1065,6 +1505,86 @@ done"#,
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn early_usage_update_during_prompt_emits_window_when_no_config_changes() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-acp-early-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `session/new` returns first, then `0 / 1M` arrives after, and no
+        // set_config_option / set_mode is needed because model/mode already match.
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-early","modes":{"currentModeId":"accept-edits"},"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"}]}]}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-early","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-early","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}}}\n'
+      ;;
+  esac
+done"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (core, _registry, emitter) = test_core("agy");
+        let mut state = TurnState::new(None);
+        let killed = AtomicBool::new(false);
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "hi".into(),
+            model: Some("gemini-4-neon".into()),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let _ = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("turn succeeds");
+        core.sink.flush();
+        teardown(&mut spawned.child).await;
+
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+            .collect();
+        let early_idx = events
+            .iter()
+            .position(|e| {
+                e["kind"] == "usage"
+                    && e["data"]["model_context_window"] == 1_048_576
+                    && e["data"].get("totalTokens").is_none()
+            })
+            .expect("early window-only frame emitted");
+        let delta_idx = events
+            .iter()
+            .position(|e| e["kind"] == "delta")
+            .expect("delta emitted");
+        assert!(
+            early_idx < delta_idx,
+            "window update must arrive before reply finishes: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn switching_to_model_without_thought_level_skips_thought_option() {
         use crate::engine::acp_turn::tests::test_core;
         use crate::engine::qoder_session::{spawn_piped_acp, teardown};
@@ -1116,9 +1636,16 @@ done"#,
             ..Default::default()
         };
 
-        let _ = handshake_and_prompt(&mut spawned.acp, &core, &mut state, &req, &killed)
-            .await
-            .expect("model without thought_level should succeed");
+        let _ = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("model without thought_level should succeed");
         core.sink.flush();
         teardown(&mut spawned.child).await;
 
@@ -1154,7 +1681,8 @@ done"#,
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn session_load_ignores_replayed_chunks_but_keeps_window() {
+    async fn session_load_ignores_replayed_chunks_and_keeps_historical_occupancy_out_of_turn_usage()
+    {
         use crate::engine::acp_turn::tests::test_core;
         use crate::engine::qoder_session::{spawn_piped_acp, teardown};
         use tokio::process::Command;
@@ -1172,7 +1700,7 @@ done"#,
       ;;
     *'"method":"session/load"'*)
       printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-old","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"OLD_HISTORY"}}}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-old","update":{{"sessionUpdate":"usage_update","used":5000,"size":1048576}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-old","update":{{"sessionUpdate":"usage_update","used":5000,"size":1048576,"_meta":{{"antigravity":{{"turnUsage":{{"inputTokens":4900,"outputTokens":100,"totalTokens":5000}}}}}}}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-old","modes":{{"currentModeId":"accept-edits"}},"configOptions":[]}}}}\n'
       ;;
     *'"method":"session/prompt"'*)
@@ -1203,15 +1731,27 @@ done"#,
             ..Default::default()
         };
 
-        let final_usage = handshake_and_prompt(&mut spawned.acp, &core, &mut state, &req, &killed)
-            .await
-            .expect("load + prompt should succeed")
-            .expect("window from load preserved");
+        let final_usage = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("load + prompt should succeed")
+        .expect("occupancy wrapper preserved");
         core.sink.flush();
         teardown(&mut spawned.child).await;
 
-        assert_eq!(final_usage["input_tokens"], 5000);
+        // Historical occupancy must live ONLY in `context_usage`, never top-level turn billing.
+        assert!(final_usage.get("input_tokens").is_none());
+        assert!(final_usage.get("total_tokens").is_none());
+        assert!(final_usage.get("totalTokens").is_none());
         assert_eq!(final_usage["model_context_window"], 1_048_576);
+        assert_eq!(final_usage["context_usage"]["input_tokens"], 5000);
+        assert_eq!(final_usage["context_usage"]["model_context_window"], 1_048_576);
 
         let sent: Vec<Value> = std::fs::read_to_string(&req_log)
             .unwrap()
@@ -1239,19 +1779,549 @@ done"#,
             .collect();
         assert_eq!(deltas, vec!["NEW_REPLY"]);
 
-        let token_usage_count = events
-            .iter()
-            .filter(|e| {
-                e["kind"] == "usage"
-                    && e["data"]
-                        .get("input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        > 0
-            })
-            .count();
-        assert_eq!(token_usage_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_sink_cancels_permission_request_immediately_without_parking() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use crate::event_sink::{EventSink, MISSION_AGENT_EVENT_NAME};
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-agy-acp-headless-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req_log = dir.join("requests.jsonl");
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-bg","modes":{{"currentModeId":"accept-edits"}},"configOptions":[]}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"toolCall":{{"toolCallId":"tc-bg","title":"Run rm"}},"options":[{{"optionId":"allow_once","name":"Allow","kind":"allow_once"}}]}}}}\n'
+      ;;
+    *'"id":99'*'"outcome":"cancelled"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}\n'
+      ;;
+  esac
+done"#,
+            log = req_log.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (mut core, registry, emitter) = test_core("agy");
+        core.sink = EventSink::with_name(emitter.clone(), MISSION_AGENT_EVENT_NAME);
+        let mut state = TurnState::new(None);
+        let killed = AtomicBool::new(false);
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "bg job".into(),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let err = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect_err("headless cancelled permission should surface clear error");
+        assert_eq!(err, "CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED");
+        assert!(registry
+            .get(&core.run_id)
+            .unwrap()
+            .questions
+            .lock()
+            .unwrap()
+            .is_empty());
+        teardown(&mut spawned.child).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_end_turn_stop_reasons_keep_partial_reply_and_report_reason() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use tokio::process::Command;
+
+        for (stop_reason, expected_code) in [
+            ("refusal", "CCGUI_AGY_STOP_REFUSAL"),
+            ("max_tokens", "CCGUI_AGY_STOP_MAX_TOKENS"),
+            ("max_turn_requests", "CCGUI_AGY_STOP_MAX_TURN_REQUESTS"),
+            ("cancelled", "CCGUI_AGY_STOP_CANCELLED"),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("ccgui-agy-stop-{stop_reason}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = format!(
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-stop","modes":{{"currentModeId":"accept-edits"}},"configOptions":[]}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-stop","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"PARTIAL"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"{stop_reason}"}}}}\n'
+      ;;
+  esac
+done"#
+            );
+            let mut command = Command::new("sh");
+            command.args(["-c", &script]);
+            let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+            let (core, _registry, emitter) = test_core("agy");
+            let mut state = TurnState::new(None);
+            let killed = AtomicBool::new(false);
+            let req = SendRequest {
+                workspace: dir.clone(),
+                prompt: "hi".into(),
+                permission: Some("auto".into()),
+                ..Default::default()
+            };
+
+            let err = handshake_and_prompt(
+                &mut spawned.acp,
+                &core,
+                &mut state,
+                &req,
+                &killed,
+                &spawned.stderr_buf,
+            )
+            .await
+            .expect_err("non-end_turn stopReason must report error");
+            core.sink.flush();
+            teardown(&mut spawned.child).await;
+
+            assert_eq!(err, expected_code);
+            let emitted = emitter.0.lock().unwrap().join(" ");
+            assert!(emitted.contains("PARTIAL"), "partial reply must be kept");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_stop_replies_cancelled_to_pending_permission_and_drops_turn_usage() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use std::sync::Arc;
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req_log = dir.join("requests.jsonl");
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-c","modes":{{"currentModeId":"accept-edits"}},"configOptions":[]}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-c","update":{{"sessionUpdate":"usage_update","used":2500,"size":1048576}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":55,"method":"session/request_permission","params":{{"toolCall":{{"toolCallId":"tc-c","title":"Run cmd"}},"options":[{{"optionId":"allow_once","name":"Allow","kind":"allow_once"}}]}}}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}\n'
+      ;;
+  esac
+done"#,
+            log = req_log.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (core, registry, _emitter) = test_core("agy");
+        let mut state = TurnState::new(None);
+        let killed = Arc::new(AtomicBool::new(false));
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "hi".into(),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let killed_bg = Arc::clone(&killed);
+        let reg_bg = Arc::clone(&registry);
+        let run_id = core.run_id.clone();
+        let stopper = tokio::spawn(async move {
+            for _ in 0..100 {
+                if !reg_bg
+                    .get(&run_id)
+                    .unwrap()
+                    .questions
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+                {
+                    killed_bg.store(true, Ordering::SeqCst);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+
+        let result = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("local stop settles cleanly without error");
+        let _ = stopper.await;
+        teardown(&mut spawned.child).await;
+
+        assert!(result.is_none(), "interrupted turn must not emit usage");
+        let sent: Vec<Value> = std::fs::read_to_string(&req_log)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(sent.iter().any(|frame| {
+            frame["id"] == 55
+                && frame["result"] == json!({ "outcome": { "outcome": "cancelled" } })
+        }));
+        assert!(sent.iter().any(|frame| frame["method"] == "session/cancel"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_load_session_false_refuses_resume_without_sending_load() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-noload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req_log = dir.join("requests.jsonl");
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false}}}}}}\n'
+      ;;
+  esac
+done"#,
+            log = req_log.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (core, _registry, _emitter) = test_core("agy");
+        let mut state = TurnState::new(Some("sid-existing".into()));
+        let killed = AtomicBool::new(false);
+        let req = SendRequest {
+            session_id: Some("sid-existing".into()),
+            workspace: dir.clone(),
+            prompt: "continue".into(),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let err = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect_err("must fail before sending session/load");
+        teardown(&mut spawned.child).await;
+
+        assert_eq!(err, "CCGUI_AGY_RESUME_UNSUPPORTED");
+        let sent = std::fs::read_to_string(&req_log).unwrap();
+        assert!(!sent.contains("session/load"));
+        assert!(!sent.contains("session/prompt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsupported_acp_subcommand_reports_clear_error_before_prompt() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-oldcli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo 'Error: unknown command \"acp\" for \"agy\"' >&2; exit 2"]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (core, _registry, _emitter) = test_core("agy");
+        let mut state = TurnState::new(None);
+        let killed = AtomicBool::new(false);
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "hi".into(),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let err = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect_err("old CLI without acp subcommand must error cleanly");
+        teardown(&mut spawned.child).await;
+
+        assert_eq!(err, "CCGUI_AGY_ACP_UNSUPPORTED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_terminal_message_preserves_structured_ccgui_codes_over_stderr() {
+        use crate::engine::qoder_session::acp_terminal_message;
+
+        let noisy_stderr = Mutex::new("INFO starting antigravity acp server...".to_string());
+        for code in [
+            "CCGUI_AGY_ACP_UNSUPPORTED",
+            "CCGUI_AGY_RESUME_UNSUPPORTED",
+            "CCGUI_AGY_STOP_REFUSAL",
+            "CCGUI_AGY_STOP_MAX_TOKENS",
+            "CCGUI_AGY_STOP_MAX_TURN_REQUESTS",
+            "CCGUI_AGY_STOP_CANCELLED",
+            "CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED",
+        ] {
+            assert_eq!(
+                acp_terminal_message(code.to_string(), &noisy_stderr),
+                code,
+                "structured code must not be overwritten by stderr"
+            );
+        }
+        let redacted = acp_terminal_message(
+            "CCGUI_AGY_STOP_OTHER:secret sk-abc123".to_string(),
+            &noisy_stderr,
+        );
+        assert!(redacted.starts_with("CCGUI_AGY_STOP_OTHER:"));
+        assert!(!redacted.contains("sk-abc123"));
+    }
+
+    #[test]
+    fn build_prompt_blocks_falls_back_to_text_when_image_capability_is_false() {
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-imgcap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("sample.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "describe".into(),
+            images: vec![img.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+
+        let native = build_prompt_blocks(&req, AgyCapabilities { image_blocks: true, ..Default::default() })
+            .expect("native image blocks");
+        assert_eq!(native.len(), 2);
+        assert_eq!(native[0]["type"], "text");
+        assert!(native[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(images::AGY_IMAGE_MARKER.trim()));
+        assert!(!native[0]["text"].as_str().unwrap().contains("read_file"));
+        assert_eq!(native[1]["type"], "image");
+
+        let fallback = build_prompt_blocks(&req, AgyCapabilities { image_blocks: false, ..Default::default() })
+            .expect("text fallback when image capability is false");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["type"], "text");
+        assert!(fallback[0]["text"].as_str().unwrap().contains("read_file"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_sink_cancels_permission_request_immediately_and_emits_warn() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use crate::event_sink::{EventSink, PLUGIN_AGENT_EVENT_NAME};
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-plugin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-plg","modes":{"currentModeId":"accept-edits"},"configOptions":[]}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":88,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc-plg","title":"Write file"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"}]}}\n'
+      ;;
+    *'"id":88'*'"outcome":"cancelled"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-plg","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Skipped privileged write."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (mut core, registry, emitter) = test_core("agy");
+        core.sink = EventSink::with_name(emitter.clone(), PLUGIN_AGENT_EVENT_NAME);
+        let mut state = TurnState::new(None);
+        let killed = AtomicBool::new(false);
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "plugin task".into(),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let _ = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("plugin run finishes cleanly after CLI handles cancelled permission");
+        core.sink.flush();
+        teardown(&mut spawned.child).await;
+
+        assert!(registry
+            .get(&core.run_id)
+            .unwrap()
+            .questions
+            .lock()
+            .unwrap()
+            .is_empty());
+        let emitted = emitter.0.lock().unwrap().join(" ");
+        assert!(emitted.contains("CCGUI_AGY_HEADLESS_PERMISSION_CANCELLED"));
+        assert!(emitted.contains("Skipped privileged write."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_permission_after_local_stop_replies_cancelled_without_parking() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use std::sync::Arc;
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("ccgui-agy-lateperm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req_log = dir.join("requests.jsonl");
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-late","modes":{{"currentModeId":"accept-edits"}},"configOptions":[]}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-late","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"working"}}}}}}}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{{"toolCall":{{"toolCallId":"tc-late","title":"Late cmd"}},"options":[{{"optionId":"allow_once","name":"Allow","kind":"allow_once"}}]}}}}\n'
+      ;;
+    *'"id":77'*'"outcome":"cancelled"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}\n'
+      ;;
+  esac
+done"#,
+            log = req_log.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (core, registry, emitter) = test_core("agy");
+        let mut state = TurnState::new(None);
+        let killed = Arc::new(AtomicBool::new(false));
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "hi".into(),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let killed_bg = Arc::clone(&killed);
+        let emitter_bg = Arc::clone(&emitter);
+        let stopper = tokio::spawn(async move {
+            for _ in 0..100 {
+                if emitter_bg.0.lock().unwrap().join(" ").contains("working") {
+                    killed_bg.store(true, Ordering::SeqCst);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+
+        let result = handshake_and_prompt(
+            &mut spawned.acp,
+            &core,
+            &mut state,
+            &req,
+            &killed,
+            &spawned.stderr_buf,
+        )
+        .await
+        .expect("late permission after stop settles cleanly");
+        let _ = stopper.await;
+        core.sink.flush();
+        teardown(&mut spawned.child).await;
+
+        assert!(result.is_none());
+        assert!(registry
+            .get(&core.run_id)
+            .unwrap()
+            .questions
+            .lock()
+            .unwrap()
+            .is_empty());
+        let sent: Vec<Value> = std::fs::read_to_string(&req_log)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(sent.iter().any(|frame| {
+            frame["id"] == 77
+                && frame["result"] == json!({ "outcome": { "outcome": "cancelled" } })
+        }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,10 +50,41 @@ export function reportedContextWindow(usage: unknown): number | undefined {
 
 /** Engines whose cache counters sit *inside* `input_tokens`. Codex reports
  *  `cached_input_tokens` / `cache_write_input_tokens` as parts of the prompt
- *  it bills (`total_tokens` = input + output), while Claude and the pi family
- *  report `cache_read_input_tokens` / `cacheRead` outside it. */
+ *  it bills (`total_tokens` = input + output), and Antigravity stream-json
+ *  reports `cache_read_tokens` inside `input_tokens` (`input_tokens +
+ *  output_tokens = total_tokens`), while Claude and the pi family report
+ *  `cache_read_input_tokens` / `cacheRead` outside it. */
 function cacheInsideInput(u: Record<string, unknown>): boolean {
-  return typeof u.cached_input_tokens === "number";
+  return typeof u.cached_input_tokens === "number" || typeof u.cache_read_tokens === "number";
+}
+
+const EXPLICIT_TOKEN_KEYS = [
+  "input_tokens",
+  "input",
+  "inputTokens",
+  "output_tokens",
+  "output",
+  "outputTokens",
+  "cache_read_input_tokens",
+  "cache_read_tokens",
+  "cacheRead",
+  "cached_input_tokens",
+  "cacheReadTokens",
+  "cache_creation_input_tokens",
+  "cacheWrite",
+  "cache_write_input_tokens",
+  "cacheWriteTokens",
+  "total_tokens",
+  "totalTokens",
+] as const;
+
+/** Distinguish an explicit zero-token occupancy reset (`{ input_tokens: 0, ... }`)
+ *  from a window-only metadata report (`{ model_context_window: 1048576 }`). */
+function hasExplicitTokenCounters(usage: Record<string, unknown>): boolean {
+  const info = asRecord(usage.info) ?? usage;
+  const nested = asRecord(info.last_token_usage);
+  const target = nested ?? info;
+  return EXPLICIT_TOKEN_KEYS.some((key) => typeof target[key] === "number");
 }
 
 /** Normalize the per-engine usage shapes (snake_case for claude/codex, bare
@@ -130,10 +161,12 @@ export function mergeUsage(next: unknown, prev: unknown): unknown {
   if (!nextObj || !prevObj) return next;
   const nextWindow = reportedContextWindow(nextObj);
   if (nextWindow) {
-    // A window-only report (no token counters — e.g. a turn whose done payload
-    // carries just the host-announced window) refines the denominator, not the
-    // numerator: fold it into prev instead of dropping prev's tokens.
-    if (!parseUsage(nextObj) && parseUsage(prevObj)) {
+    // A window-only report (no token counters — e.g. a handshake frame that
+    // announces only the model's context window) refines the denominator, not
+    // the numerator: fold it into prev instead of dropping prev's tokens.
+    // An explicit zero-token reset (`used: 0` -> `{ input_tokens: 0, ... }`)
+    // DOES carry token counters and must replace the old occupancy with 0%.
+    if (!parseUsage(nextObj) && !hasExplicitTokenCounters(nextObj) && parseUsage(prevObj)) {
       return { ...prevObj, model_context_window: nextWindow };
     }
     return next;

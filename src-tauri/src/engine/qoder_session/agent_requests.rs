@@ -41,8 +41,22 @@ pub(crate) fn permission_auto_answer(params: &Value) -> Result<Value, String> {
 
 /// Confine an agent-requested path to the workspace root; the fs capability
 /// this client advertises must never read or write outside it.
+#[cfg(test)]
 pub(crate) fn confine_path_to_workspace(
     workspace_root: &Path,
+    requested: &str,
+    for_write: bool,
+) -> Result<PathBuf, String> {
+    confine_path_to_roots(workspace_root, &[], requested, for_write)
+}
+
+/// Confine an agent-requested path to the primary workspace root or any
+/// explicitly granted additional directory root. Relative paths always resolve
+/// against `workspace_root`; canonicalization checks prevent symlink or `..`
+/// escapes outside the granted roots.
+pub(crate) fn confine_path_to_roots(
+    workspace_root: &Path,
+    additional_roots: &[PathBuf],
     requested: &str,
     for_write: bool,
 ) -> Result<PathBuf, String> {
@@ -56,15 +70,25 @@ pub(crate) fn confine_path_to_workspace(
     } else {
         workspace_root.join(candidate)
     };
-    let root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| {
-        if workspace_root.is_absolute() {
-            workspace_root.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(workspace_root)
+    let canonical_root = |root: &Path| {
+        std::fs::canonicalize(root).unwrap_or_else(|_| {
+            if root.is_absolute() {
+                root.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(root)
+            }
+        })
+    };
+    let primary_root = canonical_root(workspace_root);
+    let mut allowed = Vec::with_capacity(1 + additional_roots.len());
+    allowed.push(primary_root.clone());
+    for extra in additional_roots {
+        if extra.is_dir() {
+            allowed.push(canonical_root(extra));
         }
-    });
+    }
     let resolved = if for_write && !absolute.exists() {
         // Canonicalize the nearest EXISTING ancestor, then re-append the
         // remainder: the immediate parent may not exist yet either, and a
@@ -94,28 +118,55 @@ pub(crate) fn confine_path_to_workspace(
     } else {
         std::fs::canonicalize(&absolute).unwrap_or(absolute.clone())
     };
-    if resolved == root || resolved.starts_with(&root) {
+    if allowed
+        .iter()
+        .any(|root| resolved == *root || resolved.starts_with(root))
+    {
         Ok(resolved)
-    } else {
+    } else if additional_roots.is_empty() {
         Err(format!(
             "path '{}' escapes workspace root '{}'",
             requested,
-            root.display()
+            primary_root.display()
+        ))
+    } else {
+        Err(format!(
+            "path '{}' escapes workspace root '{}' and granted directories",
+            requested,
+            primary_root.display()
         ))
     }
 }
 
+#[cfg(test)]
 pub(crate) fn handle_fs_read(workspace_root: &Path, params: &Value) -> Result<Value, String> {
+    handle_fs_read_with_roots(workspace_root, &[], params)
+}
+
+pub(crate) fn handle_fs_read_with_roots(
+    workspace_root: &Path,
+    additional_roots: &[PathBuf],
+    params: &Value,
+) -> Result<Value, String> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "fs/read_text_file missing path".to_string())?;
-    let confined = confine_path_to_workspace(workspace_root, path, false)?;
+    let confined = confine_path_to_roots(workspace_root, additional_roots, path, false)?;
     let content = std::fs::read_to_string(&confined).map_err(|error| error.to_string())?;
     Ok(json!({ "content": content }))
 }
 
+#[cfg(test)]
 pub(crate) fn handle_fs_write(workspace_root: &Path, params: &Value) -> Result<Value, String> {
+    handle_fs_write_with_roots(workspace_root, &[], params)
+}
+
+pub(crate) fn handle_fs_write_with_roots(
+    workspace_root: &Path,
+    additional_roots: &[PathBuf],
+    params: &Value,
+) -> Result<Value, String> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
@@ -124,7 +175,7 @@ pub(crate) fn handle_fs_write(workspace_root: &Path, params: &Value) -> Result<V
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| "fs/write_text_file missing content".to_string())?;
-    let confined = confine_path_to_workspace(workspace_root, path, true)?;
+    let confined = confine_path_to_roots(workspace_root, additional_roots, path, true)?;
     if let Some(parent) = confined.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -138,16 +189,26 @@ pub(crate) fn answer_agent_request(
     method: &str,
     params: &Value,
 ) -> Value {
+    answer_agent_request_with_roots(workspace_root, &[], id, method, params)
+}
+
+pub(crate) fn answer_agent_request_with_roots(
+    workspace_root: &Path,
+    additional_roots: &[PathBuf],
+    id: &Value,
+    method: &str,
+    params: &Value,
+) -> Value {
     match method {
         "session/request_permission" => match permission_auto_answer(params) {
             Ok(result) => jsonrpc_result_response(id, result),
             Err(message) => jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message),
         },
-        "fs/read_text_file" => match handle_fs_read(workspace_root, params) {
+        "fs/read_text_file" => match handle_fs_read_with_roots(workspace_root, additional_roots, params) {
             Ok(result) => jsonrpc_result_response(id, result),
             Err(message) => jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message),
         },
-        "fs/write_text_file" => match handle_fs_write(workspace_root, params) {
+        "fs/write_text_file" => match handle_fs_write_with_roots(workspace_root, additional_roots, params) {
             Ok(result) => jsonrpc_result_response(id, result),
             Err(message) => jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message),
         },

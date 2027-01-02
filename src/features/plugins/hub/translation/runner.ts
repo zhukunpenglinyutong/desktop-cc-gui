@@ -86,6 +86,19 @@ export function runTranslationPrompt(
           if (data?.role === "assistant" && typeof data.text === "string") message = data.text;
           break;
         }
+        case "question": {
+          const data = event.data as { requestId?: string } | null;
+          const requestId = data?.requestId?.trim();
+          if (requestId) {
+            void ipc.answerQuestion(event.runId, requestId, null).catch(() => {});
+          }
+          interrupt();
+          finish({
+            ok: false,
+            error: new Error("Interactive approval is not supported during background translation"),
+          });
+          break;
+        }
         case "error": {
           const data = event.data as { message?: string } | string | null;
           const text = typeof data === "string" ? data : (data?.message ?? "translation failed");
