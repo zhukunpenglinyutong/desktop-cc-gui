@@ -288,6 +288,7 @@ pub(super) const HANDLER: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::ge
     translate::translate_text_start,
     translate::translate_text_interrupt,
     // web access
+    web::publish_composer_permission,
     web::web_access_start,
     web::web_access_stop,
     web::web_access_status,

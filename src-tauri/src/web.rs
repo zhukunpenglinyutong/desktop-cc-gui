@@ -44,11 +44,44 @@ mod history_revision;
 
 use self::dispatch::dispatch;
 
+type Permissions = std::collections::BTreeMap<&'static str, &'static str>;
+
 /// Managed inside AppState; holds the running server, if any.
 #[derive(Default)]
 pub struct WebAccessState {
     inner: Mutex<Option<Running>>,
     transition: tokio::sync::Mutex<()>,
+    permissions: watch::Sender<Permissions>,
+}
+
+fn composer_permissions(selected: &str) -> Result<Permissions, String> {
+    if !matches!(selected, "auto" | "manual" | "plan" | "bypass") {
+        return Err("Unknown permission".into());
+    }
+    Ok(crate::config::ENGINES
+        .into_iter()
+        .filter_map(|id| {
+            let engine = crate::engine::engine_by_id(id)?;
+            Some((id, engine.resolve_permission(Some(selected))))
+        })
+        .collect())
+}
+
+// Desktop IPC only. Never register this setter in web/dispatch.
+#[tauri::command]
+pub fn publish_composer_permission(
+    webview: tauri::Webview,
+    state: tauri::State<'_, crate::AppState>,
+    permission: String,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Main desktop window required".into());
+    }
+    state
+        .web
+        .permissions
+        .send_replace(composer_permissions(&permission)?);
+    Ok(())
 }
 
 impl WebAccessState {
@@ -657,11 +690,20 @@ async fn handle_socket(
     if *stop.borrow() {
         return;
     }
+    // Subscribe before taking the snapshot. Unlike a broadcast queue, watch
+    // cannot lose the last revocation when a phone falls behind the stream.
+    let mut permissions = ctx
+        .app
+        .state::<crate::AppState>()
+        .web
+        .permissions
+        .subscribe();
+    let hello = wire.hello(env!("CARGO_PKG_VERSION"), &permissions.borrow_and_update());
     // Preserve handshake ordering and let stop interrupt the first write too.
     tokio::select! {
         biased;
         _ = stop.changed() => return,
-        sent = ws_tx.send(wire.hello(env!("CARGO_PKG_VERSION"))) => {
+        sent = ws_tx.send(hello) => {
             if sent.is_err() {
                 return;
             }
@@ -675,6 +717,15 @@ async fn handle_socket(
                 msg = out_rx.recv() => match msg {
                     Some(m) => m,
                     None => return,
+                },
+                changed = permissions.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    Message::Text(json!({
+                        "type": "event", "name": "permissions://changed",
+                        "payload": &*permissions.borrow_and_update()
+                    }).to_string().into())
                 },
                 ev = events_rx.recv() => match ev {
                     Ok(m) => Message::Text(m),
