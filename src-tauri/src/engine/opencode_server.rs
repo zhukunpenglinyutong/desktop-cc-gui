@@ -25,6 +25,11 @@ pub(crate) const DEFAULT_PORT: u16 = 4096;
 const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Dual-surface 1.x (e.g. 1.18.32) can answer `/api/session` slightly before
+/// `/global/health` on a cold start. Re-check V1 over this bounded window before
+/// committing to V2, which `OpencodeServerState` then caches for its lifetime.
+const V1_CONFIRM_GRACE: Duration = Duration::from_millis(1500);
+const V1_CONFIRM_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Which HTTP surface the running server speaks. OpenCode 1.x exposed the
 /// unscoped routes (`/global/health`, `/session`, `/event`) without auth.
@@ -335,13 +340,36 @@ async fn healthy_v2(origin: &str, auth: &str) -> bool {
 /// Probe the managed server with its per-process password. Prefer v1 since
 /// some 1.x releases also implement the v2 session list.
 async fn probe(origin: &str, password: &str) -> Option<ApiFlavor> {
+    probe_with_v1_grace(origin, password, V1_CONFIRM_GRACE).await
+}
+
+async fn probe_with_v1_grace(
+    origin: &str,
+    password: &str,
+    grace: Duration,
+) -> Option<ApiFlavor> {
     if healthy_v1(origin, Some(password)).await {
         return Some(ApiFlavor::V1);
     }
-    if healthy_v2(origin, password).await {
-        return Some(ApiFlavor::V2);
+    if !healthy_v2(origin, password).await {
+        return None;
     }
-    None
+    // On 1.18.32 `/api/session` can turn healthy milliseconds before
+    // `/global/health`. Do not latch V2 (with its incompatible experimental
+    // prompt/event contract) from that window. Re-check V1 before resolving
+    // the protocol; this runs before any session or prompt is submitted, so
+    // it never replays or switches an already-sent prompt.
+    let deadline = Instant::now() + grace;
+    loop {
+        if healthy_v1(origin, Some(password)).await {
+            return Some(ApiFlavor::V1);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Some(ApiFlavor::V2);
+        }
+        sleep(V1_CONFIRM_INTERVAL.min(deadline - now)).await;
+    }
 }
 
 fn new_password() -> String {
@@ -592,6 +620,89 @@ mod tests {
             .unwrap()
             .to_ascii_lowercase()
             .contains("authorization:"));
+    }
+
+    #[tokio::test]
+    async fn dual_surface_probe_rechecks_v1_before_selecting_v2() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let health_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let health_calls_task = std::sync::Arc::clone(&health_calls);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = read_head(&mut socket).await;
+                if head.starts_with("GET /global/health") {
+                    let call = health_calls_task.fetch_add(1, Ordering::SeqCst);
+                    if call < 2 {
+                        respond(
+                            &mut socket,
+                            "503 Service Unavailable",
+                            "text/plain",
+                            "warming up",
+                        )
+                        .await;
+                    } else {
+                        respond(
+                            &mut socket,
+                            "200 OK",
+                            "application/json",
+                            r#"{"healthy":true}"#,
+                        )
+                        .await;
+                    }
+                } else if head.starts_with("GET /api/session") {
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":[],"cursor":null}"#,
+                    )
+                    .await;
+                }
+            }
+        });
+
+        assert_eq!(probe(&origin, "pw").await, Some(ApiFlavor::V1));
+        assert!(health_calls.load(Ordering::SeqCst) >= 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_surface_probe_falls_back_to_v2_for_html_health() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = read_head(&mut socket).await;
+                if head.starts_with("GET /global/health") {
+                    // Formal 2.x answers unknown unscoped paths with its SPA HTML shell.
+                    respond(&mut socket, "200 OK", "text/html", "<html></html>").await;
+                } else if head.starts_with("GET /api/session") {
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        r#"{"data":[],"cursor":null}"#,
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let start = Instant::now();
+        assert_eq!(
+            probe_with_v1_grace(&origin, "pw", Duration::from_millis(200)).await,
+            Some(ApiFlavor::V2)
+        );
+        assert!(start.elapsed() >= Duration::from_millis(150));
+        server.abort();
     }
 
     #[tokio::test]

@@ -27,6 +27,18 @@ pub(super) async fn claim_session(
     Ok(false)
 }
 
+/// Formal OpenCode 2.x (`2.2.5`, `2.4.0`) `/api/session/:id/prompt` flattens
+/// `PromptInput.Prompt.fields` into the top-level body (`{ "text", "files"? }`).
+/// 1.18.32's experimental nested `prompt` wrapper is only used by clients that
+/// select its `/api/*` surface; `probe()` keeps that dual-surface release on V1.
+pub(super) fn v2_prompt_payload(text: &str, files: Vec<Value>) -> Value {
+    let mut body = json!({ "text": text });
+    if !files.is_empty() {
+        body["files"] = Value::Array(files);
+    }
+    body
+}
+
 fn prepare_prompt(
     server: &ServerHandle,
     directory: &str,
@@ -70,11 +82,7 @@ fn prepare_prompt(
                     "source": { "type": "inline" },
                 }));
             }
-            let mut body = json!({ "text": req.prompt });
-            if !files.is_empty() {
-                body["files"] = Value::Array(files);
-            }
-            body
+            v2_prompt_payload(&req.prompt, files)
         }
     };
     let path = match server.api {
