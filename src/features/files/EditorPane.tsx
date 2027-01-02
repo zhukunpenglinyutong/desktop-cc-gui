@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import CodeMirror from "@uiw/react-codemirror";
-import type { Extension } from "@codemirror/state";
+import { EditorSelection, type Extension } from "@codemirror/state";
 import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import ExternalLink from "lucide-react/dist/esm/icons/external-link";
@@ -16,6 +16,8 @@ import { fileName, useFilesStore } from "./store";
 import type { OpenFileState } from "./store";
 import { BinaryFileView, ImageFileView } from "./EditorFallbackViews";
 import { EditorSearchPanel } from "./EditorSearchPanel";
+import { SymbolNavigation } from "./symbols/SymbolNavigation";
+import { sourceExtensions, symbolLinks } from "./symbols/syntax";
 import { useEditorSearch } from "./useEditorSearch";
 import { useEditorDraft } from "./useEditorDraft";
 import { sessionKey, useChatStore } from "@/features/chat/store";
@@ -200,7 +202,7 @@ function useEditorRef() {
   return editorRef;
 }
 
-function useEditorExtensions(name: string, wordWrap: boolean, searchExtensions: Extension[]) {
+function useEditorExtensions(name: string, wordWrap: boolean, searchExtensions: Extension[], symbols: boolean) {
   const [langExt, setLangExt] = useState<Extension[]>([]);
   // Resolve a CodeMirror grammar from the file extension (lazy-loaded).
   useEffect(() => {
@@ -221,9 +223,10 @@ function useEditorExtensions(name: string, wordWrap: boolean, searchExtensions: 
       CM_LINE_SELECTION,
       ...langExt,
       ...searchExtensions,
+      ...(symbols ? [symbolLinks] : []),
       ...(wordWrap ? [EditorView.lineWrapping] : []),
     ],
-    [langExt, wordWrap, searchExtensions],
+    [langExt, wordWrap, searchExtensions, symbols],
   );
 }
 
@@ -244,10 +247,24 @@ function useLineLocation(
     const { doc } = editorView.state;
     const first = doc.line(Math.min(lineLocation.from, doc.lines));
     const last = doc.line(Math.min(lineLocation.to, doc.lines));
-    editorView.dispatch({
-      selection: { anchor: first.from, head: last.to },
-      scrollIntoView: true,
-    });
+    if (lineLocation.symbol) {
+      const { name, column } = lineLocation.symbol;
+      // The target could have changed on disk since the lookup. Never
+      // highlight unrelated characters at the old offset.
+      const start = first.from + Math.min(column, first.length);
+      const found = first.number === lineLocation.from && first.text.startsWith(name, column);
+      const range = EditorSelection.range(start, found ? start + name.length : start);
+      editorView.dispatch({
+        selection: range,
+        effects: EditorView.scrollIntoView(range, { y: "center" }),
+      });
+      if (useFilesStore.getState().fileSplit?.focus !== "chat") editorView.focus();
+    } else {
+      editorView.dispatch({
+        selection: { anchor: first.from, head: last.to },
+        scrollIntoView: true,
+      });
+    }
     useFilesStore.setState((s) => s.lineLocation === lineLocation ? { lineLocation: null } : s);
   }, [editorView, isActiveTab, lineLocation, onViewModeChange, viewMode]);
 }
@@ -410,11 +427,14 @@ function useEditorSurface(
   const quote = useQuoteSelection(props, editorRef, isSession);
   useLineLocation(props, editorView, isActiveTab);
   const search = useEditorSearch(editorRef, readOnly);
-  const extensions = useEditorExtensions(name, props.wordWrap, search.searchExtensions);
+  const symbols = !isSession && !readOnly && props.content.kind === "text" && !!sourceExtensions(name);
+  const extensions = useEditorExtensions(name, props.wordWrap, search.searchExtensions, symbols);
   const preview = useFilePreview(props, draft, isActiveTab, search);
 
   return {
     preview,
+    symbols,
+    editorView,
     onQuoteSelection: quote.onQuoteSelection,
     quoteBlockedReason: quote.quoteBlockedReason,
     editorProps: {
@@ -460,7 +480,7 @@ function FileEditor(props: FileEditorProps) {
   const state = useEditorDraft(path, content, focused);
   const { draft, dirty, readOnly, save, saving, saveError } = state;
   const surface = useEditorSurface(props, name, isActiveTab, Boolean(entry?.session), state);
-  const { preview } = surface;
+  const { preview, editorView } = surface;
 
   if (content.kind === "image") {
     return <ImageFileView name={name} dataUrl={content.dataUrl} />;
@@ -519,6 +539,10 @@ function FileEditor(props: FileEditorProps) {
             {...surface.editorProps}
           />
           <EditorSearchPanel {...surface.panelProps} />
+          {surface.symbols && editorView && (
+            <SymbolNavigation view={editorView} path={path} draft={draft}
+              active={isActiveTab && !surface.panelProps.open} />
+          )}
         </div>
       )}
     </div>

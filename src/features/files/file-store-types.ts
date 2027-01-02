@@ -41,6 +41,9 @@ export type ExternalEditorLaunch =
   | { status: "error"; error: string };
 
 export type FileSide = "left" | "right";
+/** Text references select complete lines. Source symbols select exactly
+ * one identifier, at a zero-based UTF-16 column within the target line. */
+type FileLocation = FileLineRange & { symbol?: { name: string; column: number } };
 export interface FileSplit {
   side: FileSide;
   focus: "chat" | "editor";
@@ -69,7 +72,7 @@ export interface FilesStore {
   /** The visible file is independent of which side owns the tab shortcuts. */
   activeFilePath: string | null;
   fileSplit: FileSplit | null;
-  lineLocation: (FileLineRange & { path: string }) | null;
+  lineLocation: (FileLocation & { path: string }) | null;
   /** Paths with unsaved editor drafts (reported by EditorPane). */
   dirtyPaths: Record<string, true>;
   /** Session-identity launch state survives reloads and pending tab reopens. */
@@ -98,7 +101,7 @@ export interface FilesStore {
   loadGitStatus: (levels: Record<string, DirEntry[]>) => Promise<void>;
   selectPath: (path: string | null, isDir?: boolean) => void;
   /** Open a file as a center tab (or focus its existing tab). */
-  openFile: (path: string, range?: FileLineRange, side?: FileSide) => Promise<void>;
+  openFile: (path: string, range?: FileLocation, side?: FileSide) => Promise<void>;
   /** Open the CLI's complete native transcript in the existing editor. */
   openSessionFile: (session: SessionMeta) => Promise<void>;
   /** Ask the host's default text editor to open a stopped, local transcript. */

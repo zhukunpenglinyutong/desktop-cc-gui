@@ -139,6 +139,19 @@ pub(super) fn encode_text(
     Ok(bytes)
 }
 
+/// The editor's byte/encoding policy also applies to symbol lookup. Avoid
+/// allocating a second buffer for every UTF-8 file that doesn't match.
+pub(super) fn source_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.strip_prefix('\u{feff}').unwrap_or(text).into());
+    }
+    let (text, _, _, error, _) = decode_text(bytes, None, true).ok()?;
+    (!error).then_some(text.into())
+}
+
 pub(crate) fn is_image(path: &Path) -> bool {
     matches!(
         path.extension()

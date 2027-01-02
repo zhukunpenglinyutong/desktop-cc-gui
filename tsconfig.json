@@ -21,6 +21,7 @@
   },
   "include": [
     "src",
+    "tests/browser/editor-symbols.tsx",
     "tests/browser/send-follow.tsx",
     "tests/browser/tail-pin.tsx",
     "tests/browser/thinking-layout.tsx",

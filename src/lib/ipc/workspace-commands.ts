@@ -2,7 +2,7 @@ import { invoke } from "../transport";
 import { withGrantRetry } from "../grant";
 import type {
   Workspace, DirEntry, FileContent, FileOpResult, PasteClipboardResult, SearchHit,
-  FileIndexEntry, SlashCommandEntry, TerminalHostInfo,
+  FileIndexEntry, SlashCommandEntry, SymbolQuery, SymbolSources, TerminalHostInfo,
 } from "./workspace";
 
 export const workspaceCommands = {
@@ -96,6 +96,10 @@ export const workspaceCommands = {
     ),
   searchText: (path: string, query: string) =>
     withGrantRetry(() => invoke<SearchHit[]>("search_text", { path, query })),
+  // Navigation is confined to an already open workspace. A click in source
+  // must never prompt to grant a directory from an import statement.
+  findSymbolSources: (path: string, query: SymbolQuery) =>
+    invoke<SymbolSources>("find_symbol_sources", { path, query }),
   /** Whole-tree file index for the composer @-mention picker (relative
    * paths; backend caps at 20k entries). */
   listFileIndex: (path: string, includeIgnored = false) =>
